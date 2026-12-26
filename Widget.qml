@@ -53,8 +53,8 @@ BarWidget {
     bar: root.bar
     text: "\uDB80\uDE97"
     active: root.updateCount > 0
-    dimmed: root.hunter && root.hunter.busy !== "" && !root.popupOpen
-    tooltipText: root.popupOpen ? "" : (root.updateCount > 0 ? "Game Hunter: " + root.updateCount + " game updates"
+    dimmed: !!root.hunter && root.hunter.busy !== "" && !root.popupOpen
+    tooltipText: root.popupOpen ? "" : (root.updateCount > 0 ? "Game Hunter: " + root.updateCount + (root.updateCount === 1 ? " game update" : " game updates")
       : "Game Hunter  ·  right click for full screen")
     onPressed: function(b) {
       if (b === Qt.LeftButton) root.togglePanel()
@@ -76,8 +76,8 @@ BarWidget {
       id: browser
       anchors.fill: parent
       hunter: root.hunter
-      foreground: root.bar.foreground
-      fontFamily: root.bar.fontFamily
+      foreground: root.bar ? root.bar.foreground : Commons.Color.foreground
+      fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
       onCloseRequested: root.close()
       onExpandRequested: root.openFullscreen()
     }

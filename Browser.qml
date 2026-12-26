@@ -50,6 +50,10 @@ Item {
 
   // ----------------------------------------------------------- what is shown
 
+  function wordsOf(query) {
+    return query.toLowerCase().split(/\s+/).filter(function(w) { return w !== "" })
+  }
+
   function matches(game, words) {
     var hay = (game.name + " " + game.owner + " " + game.description + " " + game.category + " "
                + game.topics.join(" ")).toLowerCase()
@@ -58,7 +62,7 @@ Item {
   }
 
   function filtered(games, query, category, sortBy) {
-    var words = query.toLowerCase().split(/\s+/).filter(function(w) { return w !== "" })
+    var words = wordsOf(query)
     var list = games.filter(function(g) {
       if (category === "Installed" ? g.installedAs === "" : (category !== "All" && g.category !== category)) return false
       return matches(g, words)
@@ -86,12 +90,19 @@ Item {
 
   readonly property var shown: filtered(games, query, category, sortBy)
   readonly property var categories: categoryList(games)
+  readonly property var mine: installed.filter(function(g) {
+    var hay = (g.name + " " + g.repo).toLowerCase()
+    return wordsOf(root.query).every(function(w) { return hay.indexOf(w) >= 0 })
+  })
 
   // The card under the cursor, whose check result the footer spells out.
   property int cursor: 0
   readonly property var current: cursor >= 0 && cursor < shown.length ? shown[cursor] : null
 
   onShownChanged: cursor = Math.min(cursor, Math.max(0, shown.length - 1))
+  // A category can disappear (the last installed game was removed): don't stay in it.
+  onCategoriesChanged: if (!categories.some(function(c) { return c.name === category })) category = "All"
+  onTabChanged: confirmRemove = ""
   onQueryChanged: cursor = 0
   onCategoryChanged: cursor = 0
   onSortByChanged: cursor = 0
@@ -111,6 +122,22 @@ Item {
     return Math.floor(days / 365) + "y ago"
   }
 
+  // Every finding of a check, blockers first. All of them: "Add anyway" is a decision about these.
+  function findings(result) {
+    if (!result) return ""
+    return result.blockers.map(function(s) { return "✗ " + s })
+      .concat(result.warnings.map(function(s) { return "! " + s })).join("   ")
+  }
+
+  // Cards sliding under a pointer that lies still must not take the cursor from the keyboard.
+  property real pointerX: -1
+  property real pointerY: -1
+  function pointerMoved(p) {
+    var moved = pointerX >= 0 && (Math.abs(p.x - pointerX) > 1 || Math.abs(p.y - pointerY) > 1)
+    if (moved || pointerX < 0) { pointerX = p.x; pointerY = p.y }
+    return moved
+  }
+
   function verdict(result) {
     if (!result) return ""
     if (!result.ok) return "✗ blocked"
@@ -119,17 +146,29 @@ Item {
   }
 
   function play(name) {
-    if (/^[a-z0-9][a-z0-9-]*$/.test(name)) Quickshell.execDetached(["omarchy-games-vibes-launch", name])
+    if (!/^[a-z0-9][a-z0-9-]*$/.test(name)) return
+    Quickshell.execDetached(["omarchy-games-vibes-launch", name])
+    root.closeRequested()  // or the game opens behind this
+  }
+
+  function openOnGithub(repo) {
+    Qt.openUrlExternally("https://github.com/" + repo)
+    root.closeRequested()
+  }
+
+  Connections {
+    target: root.hunter
+    function onAdded(name) { root.closeRequested() }
   }
 
   // Enter on a card: check it first, add it once the check passed, play it when it is installed.
   function primary(game) {
-    if (!game || !hunter || busy !== "") return
+    if (tab !== "browse" || !game || !hunter || busy !== "") return
     var result = checks[game.repo]
     if (game.installedAs !== "") play(game.installedAs)
-    else if (!result) hunter.check(game.repo)
+    else if (!result || !result.ok) hunter.check(game.repo)
     // Enter only adds a clean check; a game with warnings needs a deliberate click on "Add anyway".
-    else if (result.ok && result.warnings.length === 0) hunter.add(game.repo, result.commit)
+    else if (result.warnings.length === 0) hunter.add(game.repo, result.commit)
   }
 
   function move(dx, dy) {
@@ -155,14 +194,16 @@ Item {
         else root.closeRequested()
         event.accepted = true
       } else if (event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab) {
-        root.cycleCategory((event.modifiers & Qt.ShiftModifier) || event.key === Qt.Key_Backtab ? -1 : 1)
+        if (root.tab === "browse") root.cycleCategory((event.modifiers & Qt.ShiftModifier) || event.key === Qt.Key_Backtab ? -1 : 1)
         event.accepted = true
       } else if (event.key === Qt.Key_Down) { root.move(0, 1); event.accepted = true }
       else if (event.key === Qt.Key_Up) { root.move(0, -1); event.accepted = true }
       else if (event.key === Qt.Key_Left && root.query === "") { root.move(-1, 0); event.accepted = true }
       else if (event.key === Qt.Key_Right && root.query === "") { root.move(1, 0); event.accepted = true }
       else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-        root.primary(root.current); event.accepted = true
+        // A held key must not run on from the check into the install.
+        if (!event.isAutoRepeat) root.primary(root.current)
+        event.accepted = true
       }
     }
 
@@ -199,7 +240,7 @@ Item {
           anchors.fill: filterInput
           verticalAlignment: Text.AlignVCenter
           visible: filterInput.text === "" && !filterInput.preeditText
-          text: "Search " + root.games.length + " games…"
+          text: "Search " + (root.tab === "browse" ? root.games.length : root.installed.length) + " games…"
           color: root.foreground
           opacity: 0.55
           font.family: root.fontFamily
@@ -316,7 +357,9 @@ Item {
           border.color: Commons.Color.accent
           clip: true
 
-          HoverHandler { onHoveredChanged: if (hovered) root.cursor = card.index }
+          HoverHandler {
+            onPointChanged: if (hovered && root.pointerMoved(point.scenePosition)) root.cursor = card.index
+          }
 
           // The screenshot, or a tile with the game's initial when it has none.
           Item {
@@ -465,13 +508,13 @@ Item {
               }
             }
             Button {
-              text: "Check"
+              text: card.result ? "Check again" : "Check"
               foreground: root.foreground
-              visible: !card.here && !card.result
+              visible: !card.here && (!card.result || !card.result.ok)
               enabled: root.busy === ""
               opacity: enabled ? 1 : 0.4
               tooltipText: "Look at the repository and the game page without installing"
-              onClicked: root.hunter.check(card.modelData.repo)
+              onClicked: { root.cursor = card.index; root.hunter.check(card.modelData.repo) }
             }
             Button {
               text: card.result && card.result.warnings.length ? "Add anyway" : "Add"
@@ -479,7 +522,8 @@ Item {
               visible: !card.here && !!card.result && card.result.ok
               enabled: root.busy === ""
               opacity: enabled ? 1 : 0.4
-              tooltipText: "Install into ~/Games/vibes. It opens when it is done."
+              tooltipText: (root.findings(card.result) ? root.findings(card.result).split("   ").join("\n") + "\n" : "")
+                           + "Install into ~/Games/vibes. It opens when it is done."
               onClicked: root.hunter.add(card.modelData.repo, card.result.commit)
             }
             Text {
@@ -501,7 +545,7 @@ Item {
             iconText: "\uDB80\uDFCC"
             foreground: root.foreground
             tooltipText: "Open on GitHub"
-            onClicked: Qt.openUrlExternally("https://github.com/" + card.modelData.repo)
+            onClicked: root.openOnGithub(card.modelData.repo)
           }
         }
       }
@@ -516,7 +560,7 @@ Item {
       wrapMode: Text.Wrap
       text: root.busy === "search" ? "Searching GitHub…"
           : root.games.length === 0 ? "No games yet. Press refresh to search GitHub."
-          : "Nothing matches “" + root.query + "”."
+          : root.query !== "" ? "Nothing matches “" + root.query + "”." : "Nothing here."
       color: root.foreground
       opacity: 0.6
       font.family: root.fontFamily
@@ -535,7 +579,7 @@ Item {
       clip: true
       spacing: Style.space(6)
       boundsBehavior: Flickable.StopAtBounds
-      model: root.installed
+      model: root.mine
 
       delegate: Row {
         id: row
@@ -594,7 +638,7 @@ Item {
             width: parent.width
             text: root.held[row.modelData.name] ? "Update waiting: " + root.held[row.modelData.name].why
                   : row.modelData.fromGithub ? row.modelData.repo : "made here, not on GitHub"
-            elide: Text.ElideRight
+            wrapMode: Text.Wrap
             color: root.foreground
             opacity: 0.6
             font.family: root.fontFamily
@@ -653,7 +697,8 @@ Item {
       id: footer
       anchors.bottom: parent.bottom
       width: parent.width
-      height: Style.space(56)
+      // Taller only for a card with many findings: none may be cut off.
+      height: Math.max(Style.space(56), implicitHeight)
       spacing: Style.space(2)
       clip: true
 
@@ -675,26 +720,22 @@ Item {
         color: root.foreground
         font.family: root.fontFamily
         font.pixelSize: Style.font.caption
+        wrapMode: Text.Wrap
+        maximumLineCount: 4
         elide: Text.ElideRight
       }
 
-      Repeater {
-        model: root.tab === "browse" && root.current && root.checks[root.current.repo] && root.current.installedAs === ""
-          ? root.checks[root.current.repo].blockers.map(function(s) { return "✗ " + s })
-            .concat(root.checks[root.current.repo].warnings.map(function(s) { return "! " + s })).slice(0, 4)
-          : []
-
-        Text {
-          required property string modelData
-          textFormat: Text.PlainText
-          width: footer.width
-          text: modelData
-          elide: Text.ElideRight
-          color: root.foreground
-          opacity: 0.9
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.caption
-        }
+      Text {
+        textFormat: Text.PlainText
+        width: parent.width
+        visible: text !== ""
+        text: root.tab === "browse" && root.current && root.current.installedAs === ""
+              ? root.findings(root.checks[root.current.repo]) : ""
+        wrapMode: Text.Wrap
+        color: root.foreground
+        opacity: 0.9
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
       }
 
       Text {

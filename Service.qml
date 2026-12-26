@@ -4,7 +4,7 @@ import Quickshell.Io
 
 // Owns every run of bin/omarchy-gamehunt for the whole shell (one bar per monitor,
 // so nothing that touches the network or the disk may live on the widget).
-// Nothing runs by itself: the script is called only when the popup opens or a button is pressed.
+// Nothing goes to the network by itself: only when the panel or window opens or a button is pressed.
 Item {
   id: root
   width: 0
@@ -37,6 +37,9 @@ Item {
   property string notice: ""
   property bool fetchingPreviews: false
 
+  // A game was installed (and is being opened).
+  signal added(string name)
+
   function clean(text, max) {
     return String(text || "").replace(/[\u0000-\u001f]/g, " ").slice(0, max)
   }
@@ -54,20 +57,23 @@ Item {
     root.notice = ""
     proc.kind = kind
     proc.target = target
+    proc.exited_ = false
+    proc.outDone = false
+    proc.errDone = false
     proc.command = ["timeout", "--kill-after=5s", String(timeoutSeconds), root.script].concat(args)
     proc.running = true
     return true
   }
 
   function search(force) { return start("search", "", force ? ["search", "--refresh"] : ["search"], 120) }
-  function check(repo) { return repoPattern.test(repo) && start("check", repo, ["check", repo], 90) }
+  function check(repo) { return repoPattern.test(repo) && start("check", repo, ["check", repo], 150) }
   // The commit the user was shown the check of; the script installs exactly that one.
   readonly property var commitPattern: /^[0-9a-f]{40}$/
   function add(repo, commit) {
     if (!repoPattern.test(repo) || !commitPattern.test(commit || "")) return false
-    return start("add", repo, ["add", repo, commit], 300)
+    return start("add", repo, ["add", repo, commit], 420)
   }
-  function remove(name) { return namePattern.test(name) && start("remove", name, ["remove", name], 60) }
+  function remove(name) { return namePattern.test(name) && start("remove", name, ["remove", name], 90) }
   function checkUpdates() { return start("updates", "", ["updates"], 180) }
   // Each upstream commit is checked first; games with warnings are held until accepted.
   // `acceptCommit` approves exactly the commit whose warnings the user saw; a newer one is held again.
@@ -88,17 +94,26 @@ Item {
     previewProc.running = true
   }
 
-  // Called when a window opens: one search per session unless the user asks again (the script
-  // keeps its own 6 hour cache), and fresh screenshots.
-  property bool loadedOnce: false
+  // Called when a window opens. The script answers from its cache for 6 hours, and only then asks
+  // GitHub again; screenshots follow a search.
   function ensureLoaded() {
     root.refresh()
-    if (!root.loadedOnce) { root.loadedOnce = true; root.search(false) }
-    else root.fetchPreviews()
+    root.search(false)
   }
 
+  // Asked while a run is under way, its answer may already be old: run once more after it.
+  property bool refreshAgain: false
   function refresh() {
-    if (!statusProc.running) statusProc.running = true
+    if (statusProc.running) root.refreshAgain = true
+    else statusProc.running = true
+  }
+
+  function forget(name) {
+    var u = Object.assign({}, root.updates), h = Object.assign({}, root.held)
+    delete u[name]
+    delete h[name]
+    root.updates = u
+    root.held = h
   }
 
   function load(parsed) {
@@ -137,17 +152,37 @@ Item {
     id: proc
     property string kind: ""
     property string target: ""
-    stdout: StdioCollector { id: out; waitForEnd: true }
-    stderr: StdioCollector { id: err; waitForEnd: true }
+    // The exit and the ends of the two streams come in no fixed order, so the result is read when
+    // all three are in (or shortly after the exit, if a stream never ends).
+    property bool exited_: false
+    property bool outDone: false
+    property bool errDone: false
+    property int exitCode: 0
+    stdout: StdioCollector { id: out; waitForEnd: true; onStreamFinished: { proc.outDone = true; proc.settle() } }
+    stderr: StdioCollector { id: err; waitForEnd: true; onStreamFinished: { proc.errDone = true; proc.settle() } }
     onExited: function(code) {
+      proc.exitCode = code
+      proc.exited_ = true
+      streamsLate.restart()
+      proc.settle()
+    }
+    function settle() {
+      if (!proc.exited_ || !proc.outDone || !proc.errDone) return
+      streamsLate.stop()
+      proc.exited_ = false
+      proc.finish(proc.exitCode, String(out.text || ""), String(err.text || ""))
+    }
+    function finish(code, outText, errText) {
       var kind = proc.kind, target = proc.target
-      var message = root.lastMessage(err.text)
+      var message = root.lastMessage(errText)
       if (code === 124 || code === 137) message = "that took too long; try again"
       if (code !== 0) {
         root.error = message || "something went wrong"
+      } else if (kind === "search") {
+        if (message.indexOf("GitHub didn't") === 0) root.notice = message
       } else if (kind === "check") {
         try {
-          var result = JSON.parse(String(out.text || "").trim())
+          var result = JSON.parse(outText.trim())
           var next = Object.assign({}, root.checks)
           next[target] = {
             ok: result.ok === true,
@@ -161,29 +196,35 @@ Item {
         } catch (e) { root.error = "unreadable check result" }
       } else if (kind === "updates") {
         try {
-          var map = {}
-          JSON.parse(String(out.text || "").trim() || "[]").forEach(function(u) {
-            if (root.namePattern.test(u.name || "") && u.updateAvailable === true) map[u.name] = true
+          var map = {}, unknown = []
+          JSON.parse(outText.trim()).forEach(function(u) {
+            if (!root.namePattern.test(u.name || "")) return
+            if (u.updateAvailable === true) map[u.name] = true
+            else if (u.updateAvailable !== false) unknown.push(u.name)
           })
           root.updates = map
-          root.notice = Object.keys(map).length ? "" : "All your games are up to date"
+          if (unknown.length) root.error = "GitHub didn't answer about " + unknown.join(", ")
+          else if (!Object.keys(map).length) root.notice = "All your games are up to date"
         } catch (e) { root.error = "unreadable update result" }
       } else if (kind === "add") {
-        root.notice = "Added " + (root.checks[target] ? root.checks[target].name : target)
+        var addedName = root.checks[target] ? root.checks[target].name : ""
+        root.notice = "Added " + (addedName || target)
+        root.forget(addedName)
+        root.added(addedName)
       } else if (kind === "remove") {
         root.notice = "Removed " + target
+        root.forget(target)
       } else if (kind === "update") {
         try {
-          var results = JSON.parse(String(out.text || "").trim() || "[]")
+          var results = JSON.parse(outText.trim())
           var nextUpdates = Object.assign({}, root.updates), nextHeld = Object.assign({}, root.held)
           var done = 0, waiting = 0, failed = []
           results.forEach(function(r) {
             if (!root.namePattern.test(r.name || "")) return
-            var why = (r.reasons || []).slice(0, 4).map(function(x) { return root.clean(x, 160) }).join("; ")
+            var why = (r.reasons || []).slice(0, 12).map(function(x) { return root.clean(x, 200) }).join("; ")
             if (r.status === "updated" || r.status === "current") { delete nextUpdates[r.name]; delete nextHeld[r.name]; if (r.status === "updated") done++ }
             else if (r.status === "held" && root.commitPattern.test(r.commit || "")) { nextHeld[r.name] = { why: why, commit: r.commit }; waiting++ }
-            else if (r.status === "held") failed.push(r.name + ": " + why)
-            else if (r.status === "blocked" || r.status === "failed") failed.push(r.name + ": " + why)
+            else { delete nextHeld[r.name]; failed.push(r.name + ": " + why) }
           })
           root.updates = nextUpdates
           root.held = nextHeld
@@ -201,6 +242,12 @@ Item {
     }
   }
 
+  Timer {
+    id: streamsLate
+    interval: 1000
+    onTriggered: { proc.outDone = true; proc.errDone = true; proc.settle() }
+  }
+
   Process {
     id: previewProc
     command: ["timeout", "--kill-after=5s", "300", root.script, "previews"]
@@ -213,6 +260,11 @@ Item {
   Process {
     id: statusProc
     command: [root.script, "status"]
+    onExited: function(code) {
+      if (!root.refreshAgain) return
+      root.refreshAgain = false
+      Qt.callLater(root.refresh)
+    }
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
