@@ -592,7 +592,7 @@ Item {
           Text {
             textFormat: Text.PlainText
             width: parent.width
-            text: root.held[row.modelData.name] ? "Update waiting: " + root.held[row.modelData.name]
+            text: root.held[row.modelData.name] ? "Update waiting: " + root.held[row.modelData.name].why
                   : row.modelData.fromGithub ? row.modelData.repo : "made here, not on GitHub"
             elide: Text.ElideRight
             color: root.foreground
@@ -618,15 +618,15 @@ Item {
             visible: row.modelData.fromGithub && !!root.updates[row.modelData.name] && !root.held[row.modelData.name]
             enabled: root.busy === ""
             tooltipText: "Checks the new version first, then updates"
-            onClicked: root.hunter.updateGames(row.modelData.name, false)
+            onClicked: root.hunter.updateGames(row.modelData.name, "")
           }
           Button {
             text: "Update anyway"
             foreground: root.foreground
             visible: row.modelData.fromGithub && !!root.held[row.modelData.name]
             enabled: root.busy === ""
-            tooltipText: root.held[row.modelData.name] || ""
-            onClicked: root.hunter.updateGames(row.modelData.name, true)
+            tooltipText: root.held[row.modelData.name] ? "Approve exactly this version: " + root.held[row.modelData.name].commit.slice(0, 7) : ""
+            onClicked: root.hunter.updateGames(row.modelData.name, root.held[row.modelData.name].commit)
           }
           Button {
             text: root.confirmRemove === row.modelData.name ? "Really remove?" : "Remove"

@@ -9,7 +9,8 @@
 #   remove NAME          Remove a game that was installed from GitHub (never unpushed work)
 #   installed            List games in ~/Games/vibes as JSON
 #   updates              Which installed games have newer commits upstream; prints JSON
-#   update [NAME] [--accept-warnings]  Check each upstream commit first; update only those that pass
+#   update [NAME] [--accept SHA]  Check each upstream commit first; update only those that pass. A game whose
+#                        check has warnings is held; --accept SHA approves exactly that commit and no other
 #   status               Cached search results merged with what is installed; prints JSON
 #   help
 #
@@ -381,8 +382,17 @@ install_pinned() {
   mkdir -p "$VIBES"
   exec 9>"$VIBES/.install.lock"
   flock 9
-  if [[ -e $dest && $(repo_of_url "$(origin_of "$name")" | tr 'A-Z' 'a-z') != "${repo,,}" ]]; then
-    die "~/Games/vibes/$name is already a game of yours"
+  if [[ -e $dest ]]; then
+    if [[ $(repo_of_url "$(origin_of "$name")" | tr 'A-Z' 'a-z') != "${repo,,}" ]]; then
+      die "~/Games/vibes/$name is already a game of yours"
+    fi
+    # Reinstalling replaces the folder, so never over work that exists only here.
+    if [[ -n $(git -C "$dest" status --porcelain 2>/dev/null) ]]; then
+      die "$name has changes you haven't committed, so it is left alone"
+    fi
+    if [[ -n $(git -C "$dest" log --branches --not --remotes --oneline -n 1 2>/dev/null) ]]; then
+      die "$name has commits that aren't pushed, so it is left alone"
+    fi
   fi
   fresh=$(mktemp -d "$VIBES/.install.XXXXXX") || die "no temporary folder"
   local game="$fresh/game" got
@@ -398,8 +408,15 @@ install_pinned() {
     rm -rf "$fresh"
     die "no index.html in that commit"
   fi
-  rm -rf "$dest"
-  mv "$game" "$dest"
+  # The old copy stays recoverable until the new one is in place.
+  if [[ -e $dest ]]; then
+    mv "$dest" "$fresh/previous" || { rm -rf "$fresh"; die "couldn't set the old copy aside"; }
+  fi
+  if ! mv "$game" "$dest"; then
+    [[ -e $fresh/previous ]] && mv "$fresh/previous" "$dest"
+    rm -rf "$fresh"
+    die "couldn't put the new copy in place; the old one was kept"
+  fi
   rm -rf "$fresh"
   exec 9>&-
 }
@@ -458,13 +475,13 @@ cmd_updates() {
   printf '%s\n' "$out"
 }
 
-# update_one NAME ACCEPT: prints one JSON object. The upstream commit is resolved to a SHA, checked
+# update_one NAME ACCEPT_SHA: prints one JSON object (with the commit it judged). The upstream commit is resolved to a SHA, checked
 # like a new game, and only then fast-forwarded to exactly that SHA.
 update_one() {
-  local name=$1 accept=$2 repo dir local_sha meta branch sha result reasons='[]'
+  local name=$1 accept=$2 repo dir local_sha meta branch sha="" result reasons='[]'
   dir="$VIBES/$name"
   repo=$(repo_of_url "$(origin_of "$name")")
-  report() { jq -cn --arg n "$name" --arg s "$1" --argjson r "$2" '{name: $n, status: $s, reasons: $r}'; }
+  report() { jq -cn --arg n "$name" --arg s "$1" --arg c "$sha" --argjson r "$2" '{name: $n, status: $s, commit: $c, reasons: $r}'; }
   [[ -n $repo ]] || { report skipped '["not installed from GitHub"]'; return; }
   meta=$(api "repos/$repo") || { report failed '["could not reach GitHub"]'; return; }
   branch=$(jq -r '.default_branch // ""' <<<"$meta")
@@ -483,8 +500,13 @@ update_one() {
     return
   fi
   reasons=$(jq -c '.warnings' <<<"$result")
-  if [[ $reasons != '[]' && $accept != 1 ]]; then
-    report held "$reasons"
+  # A confirmation covers the one commit the user was shown, never a newer one.
+  if [[ $reasons != '[]' && $accept != "$sha" ]]; then
+    if [[ -n $accept ]]; then
+      report held "$(jq -c '["the upstream version changed since you looked; review it again"] + .' <<<"$reasons")"
+    else
+      report held "$reasons"
+    fi
     return
   fi
   if timeout 180 git -C "$dir" fetch -q origin "$sha" 2>/dev/null \
@@ -497,16 +519,22 @@ update_one() {
 }
 
 cmd_update() {
-  local names=() accept=0 arg
-  for arg in "$@"; do
-    if [[ $arg == --accept-warnings ]]; then
-      accept=1
+  local names=() accept="" arg
+  while (( $# )); do
+    arg=$1
+    shift
+    if [[ $arg == --accept ]]; then
+      accept=${1:-}
+      shift || true
+      [[ $accept =~ ^[0-9a-f]{40}$ ]] || die "--accept needs a full commit SHA"
     elif valid_name "$arg"; then
       names+=("$arg")
     else
       die "unknown argument '$arg'"
     fi
   done
+  [[ -z $accept || ${#names[@]} == 1 ]] || die "--accept applies to exactly one game"
+
   if (( ${#names[@]} == 0 )); then
     while IFS= read -r arg; do names+=("$arg"); done < <(cmd_installed | jq -r '.[] | select(.fromGithub) | .name')
   fi

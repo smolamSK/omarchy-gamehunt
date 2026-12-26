@@ -30,7 +30,7 @@ Item {
   property var installed: []
   property var updates: ({})    // name -> true when upstream has newer commits
   property var checks: ({})     // repo -> check result
-  property var held: ({})       // game name -> why its update waits for a decision
+  property var held: ({})       // game name -> { why, commit }: an update waiting for a decision
   property string busy: ""      // "", "search", "check", "add", "remove", "updates", "update"
   property string busyTarget: ""
   property string error: ""
@@ -70,10 +70,14 @@ Item {
   function remove(name) { return namePattern.test(name) && start("remove", name, ["remove", name], 60) }
   function checkUpdates() { return start("updates", "", ["updates"], 180) }
   // Each upstream commit is checked first; games with warnings are held until accepted.
-  function updateGames(name, accept) {
+  // `acceptCommit` approves exactly the commit whose warnings the user saw; a newer one is held again.
+  function updateGames(name, acceptCommit) {
     var args = ["update"]
     if (name) { if (!namePattern.test(name)) return false; args.push(name) }
-    if (accept) args.push("--accept-warnings")
+    if (acceptCommit) {
+      if (!name || !commitPattern.test(acceptCommit)) return false
+      args.push("--accept", acceptCommit)
+    }
     return start("update", name || "", args, 900)
   }
 
@@ -177,7 +181,8 @@ Item {
             if (!root.namePattern.test(r.name || "")) return
             var why = (r.reasons || []).slice(0, 4).map(function(x) { return root.clean(x, 160) }).join("; ")
             if (r.status === "updated" || r.status === "current") { delete nextUpdates[r.name]; delete nextHeld[r.name]; if (r.status === "updated") done++ }
-            else if (r.status === "held") { nextHeld[r.name] = why; waiting++ }
+            else if (r.status === "held" && root.commitPattern.test(r.commit || "")) { nextHeld[r.name] = { why: why, commit: r.commit }; waiting++ }
+            else if (r.status === "held") failed.push(r.name + ": " + why)
             else if (r.status === "blocked" || r.status === "failed") failed.push(r.name + ": " + why)
           })
           root.updates = nextUpdates

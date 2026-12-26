@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.smolamsk.gamehunt",
   "name": "Game Hunter",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "author": "smolamSK",
   "description": "Finds Game Vibes games on GitHub, checks them, and adds or removes them",
   "homepage": "https://github.com/smolamSK/omarchy-gamehunt",
