@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.smolamsk.gamehunt",
+  "name": "Game Hunter",
+  "version": "1.0.0",
+  "author": "smolamSK",
+  "description": "Finds Game Vibes games on GitHub, checks them, and adds or removes them",
+  "homepage": "https://github.com/smolamSK/omarchy-gamehunt",
+  "license": "GPL-2.0-or-later",
+  "kinds": [
+    "service",
+    "bar-widget",
+    "overlay"
+  ],
+  "entryPoints": {
+    "service": "Service.qml",
+    "barWidget": "Widget.qml",
+    "overlay": "Window.qml"
+  },
+  "barWidget": {
+    "displayName": "Game Hunter",
+    "description": "Browse Game Vibes games on GitHub, check them before installing, and remove the ones you don't want. Right click for full screen.",
+    "category": "Desktop",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

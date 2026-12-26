@@ -1,0 +1,435 @@
+#!/bin/bash
+
+# omarchy-gamehunt: find Game Vibes games on GitHub, check them, add and remove them.
+#
+#   search [--refresh]   Look for games on GitHub (cached for 6 hours); prints JSON
+#   previews             Download a screenshot for each found game (from its README); prints JSON
+#   check OWNER/REPO     Inspect a repository without installing it; prints JSON
+#   add OWNER/REPO       Check, then install into ~/Games/vibes (blocked if the check fails)
+#   remove NAME          Remove a game that was installed from GitHub (never unpushed work)
+#   installed            List games in ~/Games/vibes as JSON
+#   updates              Which installed games have newer commits upstream; prints JSON
+#   update               Update every game installed from git
+#   status               Cached search results merged with what is installed; prints JSON
+#   help
+#
+# Network: only https://api.github.com, https://raw.githubusercontent.com and
+# git clones from github.com, and only when you ask (search, check, add, updates).
+# Nothing runs in the background. A GitHub token from $GITHUB_TOKEN or `gh auth token`
+# is used when there is one, for a higher rate limit.
+
+set -uo pipefail
+umask 077
+
+VIBES="$HOME/Games/vibes"
+CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/omarchy-gamehunt"
+TTL=$((6 * 3600))
+MAX_JSON=$((2 * 1024 * 1024))     # largest API answer we read
+MAX_HTML=$((6 * 1024 * 1024))     # largest index.html we accept
+MAX_REPO_KB=$((40 * 1024))        # largest repository (GitHub reports KB)
+MAX_FILES=400
+MAX_IMG=$((3 * 1024 * 1024))     # largest screenshot we keep
+UA="omarchy-gamehunt"
+
+die() { echo "omarchy-gamehunt: $*" >&2; exit 1; }
+say() { echo "omarchy-gamehunt: $*" >&2; }
+
+command -v jq >/dev/null || die "jq is required"
+command -v curl >/dev/null || die "curl is required"
+
+valid_repo() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9._-]{1,100}$ ]] && [[ $1 != *..* ]]; }
+valid_name() { [[ $1 =~ ^[a-z0-9][a-z0-9-]{0,80}$ ]]; }
+
+# The name omarchy-games-vibes-install gives a repository.
+game_name() {
+  local n=${1##*/}
+  n=${n%.git}
+  n=$(printf '%s' "$n" | sed -E 's/^omarchy-//; s/-game$//' | tr '[:upper:]_.' '[:lower:]--')
+  valid_name "$n" && printf '%s' "$n"
+}
+
+TOKEN=""
+load_token() {
+  [[ -n $TOKEN ]] && return
+  TOKEN="${GITHUB_TOKEN:-}"
+  if [[ -z $TOKEN ]] && command -v gh >/dev/null; then
+    TOKEN=$(timeout 5 gh auth token 2>/dev/null || true)
+  fi
+  return 0
+}
+
+# api PATH-OR-URL: print the JSON answer, limited in size.
+api() {
+  load_token
+  local args=(-fsSL --max-time 25 --max-filesize "$MAX_JSON" --proto '=https' --proto-redir '=https'
+    -A "$UA" -H "Accept: application/vnd.github+json")
+  [[ -n $TOKEN ]] && args+=(-H "Authorization: Bearer $TOKEN")
+  curl "${args[@]}" "https://api.github.com/$1"
+}
+
+# ---------------------------------------------------------------- installed
+
+origin_of() { git -C "$VIBES/$1" config --get remote.origin.url 2>/dev/null || true; }
+
+# owner/repo from a github.com URL, or nothing.
+repo_of_url() {
+  local u=$1
+  u=${u%.git}
+  case $u in
+  https://github.com/*) u=${u#https://github.com/} ;;
+  git@github.com:*) u=${u#git@github.com:} ;;
+  *) return 0 ;;
+  esac
+  valid_repo "$u" && printf '%s' "$u"
+}
+
+# A screenshot (or failing that the icon) kept in the game's own folder.
+local_picture() {
+  local dir="$VIBES/$1" f mime
+  for f in "$dir"/screenshot.{png,jpg,jpeg,webp} "$dir"/preview.{png,jpg,jpeg,webp}; do
+    [[ -f $f && ! -L $f ]] || continue
+    (( $(stat -c %s "$f") <= MAX_IMG )) || continue
+    mime=$(file -b --mime-type "$f")
+    case $mime in image/png | image/jpeg | image/webp) printf '%s' "$f"; return ;; esac
+  done
+}
+
+local_icon() {
+  local f="$VIBES/$1/icon.svg"
+  [[ -f $f && ! -L $f ]] && (( $(stat -c %s "$f") <= 204800 )) && printf '%s' "$f"
+  return 0
+}
+
+cmd_installed() {
+  local out='[]' page name url repo
+  for page in "$VIBES"/*/index.html; do
+    [[ -f $page ]] || continue
+    name=${page%/index.html}
+    name=${name##*/}
+    valid_name "$name" || continue
+    url=$(origin_of "$name")
+    repo=$(repo_of_url "$url")
+    out=$(jq -c --arg n "$name" --arg r "$repo" --arg p "$(local_picture "$name")" --arg i "$(local_icon "$name")" \
+      '. + [{name: $n, repo: $r, fromGithub: ($r != ""), preview: $p, icon: $i}]' <<<"$out")
+  done
+  printf '%s\n' "$out"
+}
+
+# ------------------------------------------------------------------- search
+
+# Queries: the topic people tag games with, and the naming convention the
+# omarchy-make-game skill gives them (omarchy-NAME-game).
+QUERIES=(
+  "topic:omarchy-game"
+  "topic:game-vibes"
+  "omarchy game vibes in:name,description,readme"
+  "omarchy- -game in:name"
+)
+
+search_once() {
+  local q enc all='[]' got
+  for q in "${QUERIES[@]}"; do
+    enc=$(jq -rn --arg q "$q fork:false archived:false" '$q|@uri')
+    got=$(api "search/repositories?q=$enc&sort=updated&per_page=50") || { say "GitHub search failed ($q)"; continue; }
+    all=$(jq -c --argjson more "$got" '. + ($more.items // [])' <<<"$all")
+  done
+  # Only repositories that look like a Game Vibes game, trimmed and bounded.
+  jq -c '
+    def clip($n): if . == null then "" else tostring | .[0:$n] end;
+    # First matching rule wins; the order puts the specific kinds before the broad ones.
+    def categorize:
+      ([.name, .description, ((.topics // []) | join(" "))] | map(. // "") | join(" ") | ascii_downcase) as $t
+      | if   ($t | test("solitaire|chess|checkers|mahjong|poker|blackjack|card game|board game|sudoku|minesweeper|domino|backgammon|tetris|2048")) then "Board & Card"
+        elif ($t | test("puzzle|maze|match-3|match 3|sokoban|logic|word game|brain")) then "Puzzle"
+        elif ($t | test("racing|racer|drift|kart|driving|\\bcar\\b|rally|redline")) then "Racing"
+        elif ($t | test("fps|shooter|shoot|asteroid|space invaders|bullet|turret|blaster|arena")) then "Shooter"
+        elif ($t | test("platformer|jump|runner|parkour|stomp")) then "Platformer"
+        elif ($t | test("strategy|tower defense|tower-defense|rts|tactic|4x|wargame|defen[cs]e")) then "Strategy"
+        elif ($t | test("city.?builder|builder|simulation|simulator|tycoon|idle|incremental|farm|management|sandbox|survival|craft")) then "Sim & Idle"
+        elif ($t | test("rpg|roguelike|dungeon|adventure|quest|mine|explor")) then "Adventure"
+        elif ($t | test("arcade|snake|pong|breakout|arkanoid|frogger|pinball|neon|retro|classic")) then "Arcade"
+        else "Other" end;
+    [ .[]
+      | select((.full_name // "") | test("^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+$"))
+      | select(.private != true and .fork != true and .archived != true)
+      | select(
+          ((.name // "") | test("^omarchy-.+-game$"; "i"))
+          or ((.topics // []) | index("omarchy-game") != null or index("game-vibes") != null)
+          or ((.description // "") | test("game vibes"; "i")))
+      | { repo: .full_name,
+          name: (.name | clip(100)),
+          owner: (.owner.login | clip(60)),
+          description: (.description | clip(200)),
+          stars: ((.stargazers_count // 0) | if type == "number" then . else 0 end),
+          updated: (.pushed_at | clip(25)),
+          size: ((.size // 0) | if type == "number" then . else 0 end),
+          license: ((.license.spdx_id // "") | clip(30)),
+          topics: ((.topics // []) | map(tostring | .[0:30]) | .[0:8]),
+          category: categorize,
+          url: ("https://github.com/" + .full_name) } ]
+    | unique_by(.repo) | sort_by(-.stars, .repo) | .[0:60]' <<<"$all"
+}
+
+cmd_search() {
+  mkdir -p "$CACHE"
+  local file="$CACHE/results.json" fresh=0
+  if [[ -f $file ]]; then
+    local age=$(( $(date +%s) - $(stat -c %Y "$file") ))
+    (( age < TTL )) && fresh=1
+  fi
+  if [[ ${1:-} == --refresh || $fresh == 0 ]]; then
+    say "searching GitHub"
+    local found
+    found=$(search_once)
+    if [[ $(jq 'length' <<<"$found" 2>/dev/null || echo 0) -gt 0 ]]; then
+      printf '%s\n' "$found" >"$file.part" && mv "$file.part" "$file"
+    elif [[ ! -f $file ]]; then
+      die "no games found (GitHub may be limiting requests; try again later)"
+    else
+      say "kept the earlier results"
+    fi
+  fi
+  cat "$file"
+}
+
+cmd_status() {
+  local results='[]' inst
+  [[ -f $CACHE/results.json ]] && results=$(cat "$CACHE/results.json")
+  inst=$(cmd_installed)
+  local previews
+  previews=$(preview_map)
+  jq -c --argjson inst "$inst" --argjson previews "$previews" '
+    ($inst | map(select(.repo != "")) | map({key: (.repo | ascii_downcase), value: .name}) | from_entries) as $byrepo
+    | { games: [ .[] | . + { installedAs: ($byrepo[(.repo | ascii_downcase)] // ""),
+                              preview: ($previews[.repo] // "") } ],
+        installed: $inst }' <<<"$results"
+}
+
+# ----------------------------------------------------------------- previews
+
+PREVIEWS="$CACHE/previews"
+PREVIEW_TTL=$((7 * 86400))
+
+preview_file() { printf '%s/%s' "$PREVIEWS" "${1//\//__}"; }
+
+# repo -> path of the downloaded screenshot, for the ones that have one.
+preview_map() {
+  local out='{}' f repo
+  [[ -d $PREVIEWS ]] || { echo '{}'; return; }
+  for f in "$PREVIEWS"/*.img; do
+    [[ -f $f ]] || continue
+    repo=${f##*/}; repo=${repo%.img}; repo=${repo/__//}
+    valid_repo "$repo" || continue
+    out=$(jq -c --arg r "$repo" --arg p "$f" '. + {($r): $p}' <<<"$out")
+  done
+  printf '%s\n' "$out"
+}
+
+# Fetch URL into FILE if it is a small PNG, JPEG, WebP or GIF.
+fetch_image() {
+  local url=$1 dest=$2 tmp mime
+  tmp=$(mktemp "$PREVIEWS/.part.XXXXXX") || return 1
+  if curl -fsSL --max-time 25 --max-filesize "$MAX_IMG" --proto '=https' --proto-redir '=https' -A "$UA" "$url" -o "$tmp" 2>/dev/null; then
+    mime=$(file -b --mime-type "$tmp")
+    case $mime in
+    image/png | image/jpeg | image/webp | image/gif) mv "$tmp" "$dest"; return 0 ;;
+    esac
+  fi
+  rm -f "$tmp"
+  return 1
+}
+
+# Image addresses a README points at, best first: ones named like a screenshot,
+# then the rest, never badges. Relative paths become raw.githubusercontent.com ones.
+readme_images() {
+  local repo=$1 readme base="https://raw.githubusercontent.com/$1/HEAD"
+  readme=$(curl -fsSL --max-time 20 --max-filesize 1048576 --proto '=https' --proto-redir '=https' -A "$UA" \
+    "$base/README.md" 2>/dev/null) || return 0
+  { grep -oE '!\[[^]]*\]\([^) ]+' <<<"$readme" | sed -E 's/^!\[[^]]*\]\(//'
+    grep -oiE '<img[^>]+src=["'"'"'][^"'"'"']+' <<<"$readme" | sed -E 's/.*src=["'"'"']//I'
+  } | awk -v base="$base" '
+    /shields\.io|badge|travis|workflows\/|github\.com\/[^/]+\/[^/]+\/actions|\.svg(\?|$)/ { next }
+    /\.\./ { next }
+    /^https:\/\/(raw\.githubusercontent\.com|user-images\.githubusercontent\.com|private-user-images\.githubusercontent\.com|github\.com|repository-images\.githubusercontent\.com)\// { print; next }
+    /^[A-Za-z][A-Za-z0-9+.-]*:/ { next }
+    /^\/\// { next }
+    { sub(/^\.?\//, ""); sub(/^\//, ""); print base "/" $0 }' |
+    awk '{ k = tolower($0) ~ /screenshot|preview|gameplay|demo|screen|play/ ? 0 : 1; print k "\t" NR "\t" $0 }' |
+    sort -k1,1n -k2,2n | cut -f3 | head -6
+}
+
+# preview_one REPO: leave REPO.img, or a .none marker so it isn't tried again for a week.
+preview_one() {
+  local repo=$1 dest url cand
+  valid_repo "$repo" || return 0
+  dest=$(preview_file "$repo")
+  if [[ -f $dest.img ]]; then return 0; fi
+  if [[ -f $dest.none ]] && (( $(date +%s) - $(stat -c %Y "$dest.none") < PREVIEW_TTL )); then return 0; fi
+  while IFS= read -r url; do
+    [[ -n $url ]] && fetch_image "$url" "$dest.img" && { rm -f "$dest.none"; return 0; }
+  done < <(readme_images "$repo")
+  for cand in screenshot.png screenshot.jpg preview.png preview.jpg screenshots/1.png docs/screenshot.png assets/screenshot.png; do
+    fetch_image "https://raw.githubusercontent.com/$repo/HEAD/$cand" "$dest.img" && { rm -f "$dest.none"; return 0; }
+  done
+  : >"$dest.none"
+}
+
+cmd_previews() {
+  mkdir -p "$PREVIEWS"
+  [[ -f $CACHE/results.json ]] || cmd_search >/dev/null || exit 1
+  say "fetching screenshots"
+  export -f preview_one preview_file fetch_image readme_images valid_repo
+  export PREVIEWS PREVIEW_TTL MAX_IMG UA
+  jq -r '.[].repo' "$CACHE/results.json" | xargs -P 4 -I{} bash -c 'preview_one "$1"' _ {} 
+  # Stale marker files and images of repositories no longer listed go.
+  find "$PREVIEWS" -name '.part.*' -mmin +10 -delete 2>/dev/null
+  preview_map
+}
+
+# ------------------------------------------------------------------- check
+
+# check REPO: print {repo, name, ok, blockers[], warnings[], info[]}.
+cmd_check() {
+  local repo=${1:-}
+  valid_repo "$repo" || die "that is not an owner/repository name"
+  local name blockers=() warnings=() info=()
+  name=$(game_name "$repo") || { blockers+=("The repository name does not make a usable game name"); name=""; }
+
+  local meta tree
+  meta=$(api "repos/$repo") || die "couldn't read $repo from GitHub"
+  local size private archived branch
+  size=$(jq -r '.size // 0' <<<"$meta"); private=$(jq -r '.private' <<<"$meta")
+  archived=$(jq -r '.archived' <<<"$meta"); branch=$(jq -r '.default_branch // "HEAD"' <<<"$meta")
+  [[ $branch =~ ^[A-Za-z0-9._/-]{1,100}$ ]] || { blockers+=("Unusual default branch name"); branch=HEAD; }
+  [[ $private == false ]] || blockers+=("The repository is not public")
+  [[ $archived == true ]] && warnings+=("The repository is archived and won't get fixes")
+  (( size > MAX_REPO_KB )) && blockers+=("The repository is $((size / 1024)) MB, too big for a game")
+  [[ $(jq -r '.license.spdx_id // ""' <<<"$meta") == "" ]] && warnings+=("No licence declared")
+
+  tree=$(api "repos/$repo/git/trees/$(jq -rn --arg b "$branch" '$b|@uri')?recursive=1") || tree='{}'
+  local files
+  files=$(jq -r '[.tree[]? | select(.type == "blob")] | length' <<<"$tree" 2>/dev/null || echo 0)
+  local html_size
+  html_size=$(jq -r '[.tree[]? | select(.path == "index.html" and .type == "blob")][0].size // -1' <<<"$tree" 2>/dev/null || echo -1)
+  if (( html_size < 0 )); then
+    blockers+=("No index.html at the root, so it isn't a Game Vibes game")
+  elif (( html_size > MAX_HTML )); then
+    blockers+=("index.html is $((html_size / 1048576)) MB")
+  fi
+  (( files > MAX_FILES )) && blockers+=("$files files, more than a game needs")
+  jq -e '[.tree[]? | select(.path == "icon.svg")] | length > 0' <<<"$tree" >/dev/null 2>&1 \
+    || warnings+=("No icon.svg, so it gets a plain tile")
+  jq -e '[.tree[]? | select(.mode == "120000")] | length > 0' <<<"$tree" >/dev/null 2>&1 \
+    && warnings+=("Contains symbolic links (they are removed on install)")
+  jq -e '[.tree[]? | select(.path | test("\\.(sh|exe|so|bin|py|js)$"; "i"))
+          | select(.path != "index.html")] | length > 0' <<<"$tree" >/dev/null 2>&1 \
+    && warnings+=("Ships scripts or binaries besides the game page")
+  jq -e '.truncated == true' <<<"$tree" >/dev/null 2>&1 && warnings+=("File list was cut short")
+
+  if [[ -n $name && -d $VIBES/$name ]]; then
+    local mine
+    mine=$(repo_of_url "$(origin_of "$name")")
+    if [[ ${mine,,} == "${repo,,}" ]]; then info+=("Already installed; adding again reinstalls it")
+    else blockers+=("~/Games/vibes/$name is already a different game of yours"); fi
+  fi
+
+  # Read the page itself, and flag what a game shouldn't need.
+  if (( ${#blockers[@]} == 0 )); then
+    local page
+    page=$(mktemp) || die "no temporary file"
+    if curl -fsSL --max-time 30 --max-filesize "$MAX_HTML" --proto '=https' --proto-redir '=https' -A "$UA" \
+        "https://raw.githubusercontent.com/$repo/$(jq -rn --arg b "$branch" '$b|@uri')/index.html" -o "$page"; then
+      grep -q 'three\.min\.js' "$page" || warnings+=("Doesn't load ../three.min.js; may not be built on the Game Vibes template")
+      grep -Eq '\bfetch\s*\(|XMLHttpRequest|WebSocket|EventSource|sendBeacon|navigator\.mediaDevices|getUserMedia' "$page" \
+        && warnings+=("Talks to the network or uses the camera or microphone")
+      grep -Eiq '<script[^>]+src=["'"'"']?https?://|import\s*\(|importScripts' "$page" \
+        && warnings+=("Loads code from the internet")
+      grep -Eq '\beval\s*\(|new\s+Function\s*\(' "$page" && warnings+=("Runs code built at runtime (eval)")
+      grep -Eq 'document\.cookie|indexedDB|navigator\.clipboard|window\.open|location\.(href|assign|replace)\s*=' "$page" \
+        && warnings+=("Touches cookies, the clipboard, or navigates away")
+      info+=("index.html is $(( $(stat -c %s "$page") / 1024 )) KB")
+    else
+      warnings+=("Couldn't read index.html to inspect it")
+    fi
+    rm -f "$page"
+  fi
+
+  local ok=true
+  (( ${#blockers[@]} )) && ok=false
+  jq -cn --arg repo "$repo" --arg name "$name" --argjson ok "$ok" \
+    --arg b "$(printf '%s\n' "${blockers[@]:-}")" --arg w "$(printf '%s\n' "${warnings[@]:-}")" --arg i "$(printf '%s\n' "${info[@]:-}")" '
+    def lines: split("\n") | map(select(. != ""));
+    {repo: $repo, name: $name, ok: $ok, blockers: ($b|lines), warnings: ($w|lines), info: ($i|lines)}'
+}
+
+# --------------------------------------------------------------- add / remove
+
+cmd_add() {
+  local repo=${1:-} result
+  valid_repo "$repo" || die "that is not an owner/repository name"
+  say "checking $repo"
+  result=$(cmd_check "$repo") || exit 1
+  if [[ $(jq -r '.ok' <<<"$result") != true ]]; then
+    die "blocked: $(jq -r '.blockers | join("; ")' <<<"$result")"
+  fi
+  command -v omarchy-games-vibes-install >/dev/null || die "omarchy-games-vibes-install not found"
+  say "installing $repo"
+  omarchy-games-vibes-install "https://github.com/$repo.git" >&2 || die "install failed"
+  say "added $(jq -r '.name' <<<"$result")"
+}
+
+cmd_remove() {
+  local name=${1:-}
+  valid_name "$name" || die "that is not a game name"
+  [[ -d $VIBES/$name ]] || die "no game called $name in ~/Games/vibes"
+  local repo
+  repo=$(repo_of_url "$(origin_of "$name")")
+  [[ -n $repo ]] || die "$name wasn't installed from GitHub, so it is left alone"
+  # Never throw away work that exists only here.
+  if [[ -n $(git -C "$VIBES/$name" status --porcelain 2>/dev/null) ]]; then
+    die "$name has changes you haven't committed, so it is left alone"
+  fi
+  if [[ -n $(git -C "$VIBES/$name" log --branches --not --remotes --oneline -n 1 2>/dev/null) ]]; then
+    die "$name has commits that aren't pushed, so it is left alone"
+  fi
+  omarchy-games-vibes-remove "$name" >&2 || die "remove failed"
+  say "removed $name"
+}
+
+# ------------------------------------------------------------------ updates
+
+cmd_updates() {
+  local out='[]' name repo local_sha remote_sha
+  while IFS= read -r line; do
+    name=$(jq -r '.name' <<<"$line"); repo=$(jq -r '.repo' <<<"$line")
+    [[ -n $repo ]] || continue
+    local_sha=$(git -C "$VIBES/$name" rev-parse HEAD 2>/dev/null || true)
+    remote_sha=$(timeout 20 git ls-remote "https://github.com/$repo.git" HEAD 2>/dev/null | awk '{print $1; exit}')
+    [[ $local_sha =~ ^[0-9a-f]{40}$ && $remote_sha =~ ^[0-9a-f]{40}$ ]] || continue
+    out=$(jq -c --arg n "$name" --arg r "$repo" --argjson u "$([[ $local_sha != "$remote_sha" ]] && echo true || echo false)" \
+      '. + [{name: $n, repo: $r, updateAvailable: $u}]' <<<"$out")
+  done < <(cmd_installed | jq -c '.[] | select(.fromGithub)')
+  printf '%s\n' "$out"
+}
+
+cmd_update() {
+  command -v omarchy-games-vibes-update >/dev/null || die "omarchy-games-vibes-update not found"
+  omarchy-games-vibes-update >&2 || die "update failed"
+  say "games updated"
+}
+
+# --------------------------------------------------------------------- main
+
+case "${1:-help}" in
+search) shift; cmd_search "$@" ;;
+previews) cmd_previews ;;
+check) shift; cmd_check "$@" ;;
+add) shift; cmd_add "$@" ;;
+remove) shift; cmd_remove "$@" ;;
+installed) cmd_installed ;;
+updates) cmd_updates ;;
+update) cmd_update ;;
+status) cmd_status ;;
+help | -h | --help) sed -n '3,15p' "$0" | sed 's/^# \{0,1\}//' ;;
+*) die "unknown command '$1' (try help)" ;;
+esac

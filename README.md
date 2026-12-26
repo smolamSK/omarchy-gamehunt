@@ -1,0 +1,50 @@
+# Game Hunter
+
+An Omarchy shell plugin that finds [Game Vibes](https://learn.omacom.io) games on GitHub, checks them, and adds or removes them.
+
+A gamepad appears in the bar. Click it for a keyboard-driven panel; right-click it (or press the expand button in the panel, or run `omarchy-shell shell summon io.github.smolamsk.gamehunt`) to open the same browser full screen like an app, with as many columns as fit. Esc closes it.
+
+The panel:
+
+- A grid of games with a **screenshot** (taken from the repository's README when it has one), category, stars and last update.
+- **Search** by just typing (name, author, description, topics). **Categories** (Arcade, Puzzle, Shooter, Board & Card, Racing, Platformer, Strategy, Sim & Idle, Adventure, Other, Installed) are guessed from each repository's name, description and topics. **Sort** by stars, newest or name.
+- Keys: arrows move, Enter checks, then adds (or plays an installed game), Tab cycles categories, Esc clears the search and then closes.
+- **Check** inspects a repository without installing it: an `index.html` at the root, size, symlinks, scripts and binaries, a licence and an icon. It also scans the game page for network use, code loaded from the internet, `eval`, and cookie, clipboard or navigation use. The findings for the highlighted card appear at the bottom.
+- **Add** appears after a check with no blockers and installs through `omarchy games vibes install`. With warnings it reads "Add anyway".
+- **My games** lists `~/Games/vibes`. **Remove** works only for games cloned from GitHub, asks twice, and refuses a game with uncommitted or unpushed work. The refresh button looks for newer upstream commits, and **Update all** runs `omarchy games vibes update`.
+
+The check is a heuristic, not a sandbox. A game is JavaScript that runs in your session, so read what you install.
+
+## Install
+
+```bash
+omarchy plugin add https://github.com/smolamSK/omarchy-gamehunt.git --enable
+```
+
+Or open the Omarchy plugin marketplace and copy the command from the listing. The gamepad icon appears on the right of the bar; `omarchy bar put io.github.smolamsk.gamehunt --section left` moves it. Bind `omarchy-shell shell summon io.github.smolamsk.gamehunt` to a key to open the full-screen window; `omarchy-shell shell toggle io.github.smolamsk.gamehunt` closes it again.
+
+## Remove
+
+```bash
+omarchy plugin remove io.github.smolamsk.gamehunt --yes
+```
+
+This removes the plugin only. Games you added stay in `~/Games/vibes` (remove them from the plugin's My games tab first, or with `omarchy games vibes remove NAME`). The screenshot and search cache in `~/.cache/omarchy-gamehunt` can be deleted by hand.
+
+## Requirements
+
+Omarchy with Game Vibes (the `omarchy games vibes` commands) and the shell plugin runtime (4.5 / 4.6+). Command-line tools, all in a default Omarchy install: `bash`, `curl`, `jq`, `git`, `file`, `xargs`, `timeout`. The GitHub CLI (`gh`) is optional: if it is logged in, its token is used for a higher search rate limit.
+
+The plugin never changes your configuration. It writes only to `~/Games/vibes` (through Omarchy's own install and remove commands) and its cache folder.
+
+## Network
+
+Only when you open the popup or press a button: `api.github.com` (search, repository metadata), `raw.githubusercontent.com` (the game page to scan it, READMEs and screenshots, each at most 3 MB and checked to be a real PNG, JPEG, WebP or GIF, cached in `~/.cache/omarchy-gamehunt`), and git clones from github.com. Search results are cached for 6 hours. Nothing runs in the background. A GitHub token from `$GITHUB_TOKEN` or `gh auth token` is used if present, for a higher rate limit.
+
+## Command line
+
+`bin/omarchy-gamehunt help` — `search`, `check`, `add`, `remove`, `installed`, `updates`, `update`, `previews`, `status`.
+
+## Development
+
+`bash -n bin/omarchy-gamehunt`, `omarchy plugin validate .`. QML changes need `omarchy restart shell`.
