@@ -10,8 +10,8 @@ The panel:
 - **Search** by just typing (name, author, description, topics). **Categories** (Arcade, Puzzle, Shooter, Board & Card, Racing, Platformer, Strategy, Sim & Idle, Adventure, Other, Installed) are guessed from each repository's name, description and topics. **Sort** by stars, newest or name.
 - Keys: arrows move, Enter checks, then adds (or plays an installed game), Tab cycles categories, Esc clears the search and then closes.
 - **Check** inspects a repository without installing it: an `index.html` at the root, size, symlinks, scripts and binaries, a licence and an icon. It also scans the game page for network use, code loaded from the internet, `eval`, and cookie, clipboard or navigation use. The findings for the highlighted card appear at the bottom.
-- **Add** appears after a check with no blockers and installs through `omarchy games vibes install`. With warnings it reads "Add anyway".
-- **My games** lists `~/Games/vibes`. **Remove** works only for games cloned from GitHub, asks twice, and refuses a game with uncommitted or unpushed work. The refresh button looks for newer upstream commits, and **Update all** runs `omarchy games vibes update`.
+- **Add** appears after a check with no blockers. The check reads one exact commit, and Add installs exactly that commit (never whatever the branch has become since). With warnings it reads "Add anyway". The game is cloned on its default branch, so `git pull` and `omarchy games vibes update` keep working.
+- **My games** lists `~/Games/vibes`. **Remove** works only for games cloned from GitHub, asks twice, and refuses a game with uncommitted or unpushed work. The refresh button looks for newer upstream commits, and **Update** checks the new upstream commit the same way before applying it (fast-forward to exactly that commit). An update whose check has warnings is held until you press **Update anyway**; one with blockers is refused. Games with uncommitted changes are never touched.
 
 The check is a heuristic, not a sandbox. A game is JavaScript that runs in your session, so read what you install.
 

@@ -4,12 +4,12 @@
 #
 #   search [--refresh]   Look for games on GitHub (cached for 6 hours); prints JSON
 #   previews             Download a screenshot for each found game (from its README); prints JSON
-#   check OWNER/REPO     Inspect a repository without installing it; prints JSON
-#   add OWNER/REPO       Check, then install into ~/Games/vibes (blocked if the check fails)
+#   check OWNER/REPO [SHA]  Inspect one exact commit (default: the branch tip, resolved to its SHA); prints JSON
+#   add OWNER/REPO [SHA] Check that commit, then install exactly that commit (blocked if the check fails)
 #   remove NAME          Remove a game that was installed from GitHub (never unpushed work)
 #   installed            List games in ~/Games/vibes as JSON
 #   updates              Which installed games have newer commits upstream; prints JSON
-#   update               Update every game installed from git
+#   update [NAME] [--accept-warnings]  Check each upstream commit first; update only those that pass
 #   status               Cached search results merged with what is installed; prints JSON
 #   help
 #
@@ -290,8 +290,9 @@ cmd_previews() {
 
 # check REPO: print {repo, name, ok, blockers[], warnings[], info[]}.
 cmd_check() {
-  local repo=${1:-}
+  local repo=${1:-} want=${2:-}
   valid_repo "$repo" || die "that is not an owner/repository name"
+  [[ -z $want || $want =~ ^[0-9a-f]{40}$ ]] || die "that is not a full commit SHA"
   local name blockers=() warnings=() info=()
   name=$(game_name "$repo") || { blockers+=("The repository name does not make a usable game name"); name=""; }
 
@@ -306,7 +307,13 @@ cmd_check() {
   (( size > MAX_REPO_KB )) && blockers+=("The repository is $((size / 1024)) MB, too big for a game")
   [[ $(jq -r '.license.spdx_id // ""' <<<"$meta") == "" ]] && warnings+=("No licence declared")
 
-  tree=$(api "repos/$repo/git/trees/$(jq -rn --arg b "$branch" '$b|@uri')?recursive=1") || tree='{}'
+  # Everything below reads this one commit, and add installs this same commit.
+  local sha=$want
+  if [[ -z $sha ]]; then
+    sha=$(api "repos/$repo/commits/$(jq -rn --arg b "$branch" '$b|@uri')" | jq -r '.sha // ""') || sha=""
+  fi
+  [[ $sha =~ ^[0-9a-f]{40}$ ]] || die "couldn't resolve the commit to check"
+  tree=$(api "repos/$repo/git/trees/$sha?recursive=1") || tree='{}'
   local files
   files=$(jq -r '[.tree[]? | select(.type == "blob")] | length' <<<"$tree" 2>/dev/null || echo 0)
   local html_size
@@ -320,7 +327,7 @@ cmd_check() {
   jq -e '[.tree[]? | select(.path == "icon.svg")] | length > 0' <<<"$tree" >/dev/null 2>&1 \
     || warnings+=("No icon.svg, so it gets a plain tile")
   jq -e '[.tree[]? | select(.mode == "120000")] | length > 0' <<<"$tree" >/dev/null 2>&1 \
-    && warnings+=("Contains symbolic links (they are removed on install)")
+    && warnings+=("Contains symbolic links (they are never followed)")
   jq -e '[.tree[]? | select(.path | test("\\.(sh|exe|so|bin|py|js)$"; "i"))
           | select(.path != "index.html")] | length > 0' <<<"$tree" >/dev/null 2>&1 \
     && warnings+=("Ships scripts or binaries besides the game page")
@@ -329,7 +336,8 @@ cmd_check() {
   if [[ -n $name && -d $VIBES/$name ]]; then
     local mine
     mine=$(repo_of_url "$(origin_of "$name")")
-    if [[ ${mine,,} == "${repo,,}" ]]; then info+=("Already installed; adding again reinstalls it")
+    if [[ ${mine,,} == "${repo,,}" ]]; then
+      [[ -n ${GAMEHUNT_UPDATING:-} ]] || info+=("Already installed; adding again reinstalls it")
     else blockers+=("~/Games/vibes/$name is already a different game of yours"); fi
   fi
 
@@ -338,7 +346,7 @@ cmd_check() {
     local page
     page=$(mktemp) || die "no temporary file"
     if curl -fsSL --max-time 30 --max-filesize "$MAX_HTML" --proto '=https' --proto-redir '=https' -A "$UA" \
-        "https://raw.githubusercontent.com/$repo/$(jq -rn --arg b "$branch" '$b|@uri')/index.html" -o "$page"; then
+        "https://raw.githubusercontent.com/$repo/$sha/index.html" -o "$page"; then
       grep -q 'three\.min\.js' "$page" || warnings+=("Doesn't load ../three.min.js; may not be built on the Game Vibes template")
       grep -Eq '\bfetch\s*\(|XMLHttpRequest|WebSocket|EventSource|sendBeacon|navigator\.mediaDevices|getUserMedia' "$page" \
         && warnings+=("Talks to the network or uses the camera or microphone")
@@ -356,26 +364,64 @@ cmd_check() {
 
   local ok=true
   (( ${#blockers[@]} )) && ok=false
-  jq -cn --arg repo "$repo" --arg name "$name" --argjson ok "$ok" \
+  jq -cn --arg repo "$repo" --arg name "$name" --arg commit "$sha" --arg branch "$branch" --argjson ok "$ok" \
     --arg b "$(printf '%s\n' "${blockers[@]:-}")" --arg w "$(printf '%s\n' "${warnings[@]:-}")" --arg i "$(printf '%s\n' "${info[@]:-}")" '
     def lines: split("\n") | map(select(. != ""));
-    {repo: $repo, name: $name, ok: $ok, blockers: ($b|lines), warnings: ($w|lines), info: ($i|lines)}'
+    {repo: $repo, name: $name, commit: $commit, branch: $branch, ok: $ok, blockers: ($b|lines), warnings: ($w|lines), info: ($i|lines)}'
 }
 
 # --------------------------------------------------------------- add / remove
 
+# install_pinned REPO NAME SHA BRANCH: clone exactly SHA (never the branch tip of the moment) next to
+# the other games, then move it into place. It ends up on BRANCH tracking origin, so
+# `git pull` and `omarchy games vibes update` keep working.
+install_pinned() {
+  local repo=$1 name=$2 sha=$3 branch=$4 url="https://github.com/$1.git" dest="$VIBES/$2" fresh
+  [[ $branch =~ ^[A-Za-z0-9._/-]{1,100}$ && $branch != -* ]] || die "unusual branch name"
+  mkdir -p "$VIBES"
+  exec 9>"$VIBES/.install.lock"
+  flock 9
+  if [[ -e $dest && $(repo_of_url "$(origin_of "$name")" | tr 'A-Z' 'a-z') != "${repo,,}" ]]; then
+    die "~/Games/vibes/$name is already a game of yours"
+  fi
+  fresh=$(mktemp -d "$VIBES/.install.XXXXXX") || die "no temporary folder"
+  local game="$fresh/game" got
+  if ! { git init -q "$game" \
+      && git -C "$game" remote add origin "$url" \
+      && timeout 180 git -C "$game" fetch -q --depth 1 origin "$sha:refs/remotes/origin/$branch" \
+      && got=$(git -C "$game" rev-parse "refs/remotes/origin/$branch") && [[ $got == "$sha" ]] \
+      && git -C "$game" -c core.symlinks=false checkout -q -B "$branch" "origin/$branch"; }; then
+    rm -rf "$fresh"
+    die "couldn't download commit ${sha:0:7}"
+  fi
+  if [[ ! -f $game/index.html || -L $game/index.html ]]; then
+    rm -rf "$fresh"
+    die "no index.html in that commit"
+  fi
+  rm -rf "$dest"
+  mv "$game" "$dest"
+  rm -rf "$fresh"
+  exec 9>&-
+}
+
 cmd_add() {
-  local repo=${1:-} result
+  local repo=${1:-} want=${2:-} result sha branch name
   valid_repo "$repo" || die "that is not an owner/repository name"
   say "checking $repo"
-  result=$(cmd_check "$repo") || exit 1
+  result=$(cmd_check "$repo" $want) || exit 1
   if [[ $(jq -r '.ok' <<<"$result") != true ]]; then
     die "blocked: $(jq -r '.blockers | join("; ")' <<<"$result")"
   fi
-  command -v omarchy-games-vibes-install >/dev/null || die "omarchy-games-vibes-install not found"
-  say "installing $repo"
-  omarchy-games-vibes-install "https://github.com/$repo.git" >&2 || die "install failed"
-  say "added $(jq -r '.name' <<<"$result")"
+  sha=$(jq -r '.commit' <<<"$result")
+  branch=$(jq -r '.branch' <<<"$result")
+  name=$(jq -r '.name' <<<"$result")
+  valid_name "$name" || die "unusable game name"
+  say "installing $repo at ${sha:0:7}"
+  install_pinned "$repo" "$name" "$sha" "$branch"
+  if command -v omarchy-games-vibes-launch >/dev/null; then
+    omarchy-games-vibes-launch "$name" >/dev/null 2>&1 &
+  fi
+  say "added $name"
 }
 
 cmd_remove() {
@@ -412,10 +458,66 @@ cmd_updates() {
   printf '%s\n' "$out"
 }
 
+# update_one NAME ACCEPT: prints one JSON object. The upstream commit is resolved to a SHA, checked
+# like a new game, and only then fast-forwarded to exactly that SHA.
+update_one() {
+  local name=$1 accept=$2 repo dir local_sha meta branch sha result reasons='[]'
+  dir="$VIBES/$name"
+  repo=$(repo_of_url "$(origin_of "$name")")
+  report() { jq -cn --arg n "$name" --arg s "$1" --argjson r "$2" '{name: $n, status: $s, reasons: $r}'; }
+  [[ -n $repo ]] || { report skipped '["not installed from GitHub"]'; return; }
+  meta=$(api "repos/$repo") || { report failed '["could not reach GitHub"]'; return; }
+  branch=$(jq -r '.default_branch // ""' <<<"$meta")
+  [[ $branch =~ ^[A-Za-z0-9._/-]{1,100}$ && $branch != -* ]] || { report failed '["unusual branch name"]'; return; }
+  sha=$(api "repos/$repo/commits/$(jq -rn --arg b "$branch" '$b|@uri')" | jq -r '.sha // ""')
+  [[ $sha =~ ^[0-9a-f]{40}$ ]] || { report failed '["could not resolve the new commit"]'; return; }
+  local_sha=$(git -C "$dir" rev-parse HEAD 2>/dev/null || true)
+  if [[ $local_sha == "$sha" ]]; then report current '[]'; return; fi
+  if [[ -n $(git -C "$dir" status --porcelain 2>/dev/null) ]]; then
+    report held '["has changes you have not committed"]'
+    return
+  fi
+  result=$(GAMEHUNT_UPDATING=1 cmd_check "$repo" "$sha") || { report failed '["the check could not run"]'; return; }
+  if [[ $(jq -r '.ok' <<<"$result") != true ]]; then
+    report blocked "$(jq -c '.blockers' <<<"$result")"
+    return
+  fi
+  reasons=$(jq -c '.warnings' <<<"$result")
+  if [[ $reasons != '[]' && $accept != 1 ]]; then
+    report held "$reasons"
+    return
+  fi
+  if timeout 180 git -C "$dir" fetch -q origin "$sha" 2>/dev/null \
+      && [[ $(git -C "$dir" rev-parse FETCH_HEAD) == "$sha" ]] \
+      && git -C "$dir" -c core.symlinks=false merge -q --ff-only FETCH_HEAD >/dev/null 2>&1; then
+    report updated "$reasons"
+  else
+    report failed '["the history changed upstream, so it was not fast-forwarded"]'
+  fi
+}
+
 cmd_update() {
-  command -v omarchy-games-vibes-update >/dev/null || die "omarchy-games-vibes-update not found"
-  omarchy-games-vibes-update >&2 || die "update failed"
-  say "games updated"
+  local names=() accept=0 arg
+  for arg in "$@"; do
+    if [[ $arg == --accept-warnings ]]; then
+      accept=1
+    elif valid_name "$arg"; then
+      names+=("$arg")
+    else
+      die "unknown argument '$arg'"
+    fi
+  done
+  if (( ${#names[@]} == 0 )); then
+    while IFS= read -r arg; do names+=("$arg"); done < <(cmd_installed | jq -r '.[] | select(.fromGithub) | .name')
+  fi
+  local out='[]' one name
+  for name in "${names[@]}"; do
+    [[ -d $VIBES/$name/.git ]] || continue
+    say "checking $name"
+    one=$(update_one "$name" "$accept")
+    out=$(jq -c --argjson o "$one" '. + [$o]' <<<"$out")
+  done
+  printf '%s\n' "$out"
 }
 
 # --------------------------------------------------------------------- main
@@ -428,7 +530,7 @@ add) shift; cmd_add "$@" ;;
 remove) shift; cmd_remove "$@" ;;
 installed) cmd_installed ;;
 updates) cmd_updates ;;
-update) cmd_update ;;
+update) shift; cmd_update "$@" ;;
 status) cmd_status ;;
 help | -h | --help) sed -n '3,15p' "$0" | sed 's/^# \{0,1\}//' ;;
 *) die "unknown command '$1' (try help)" ;;

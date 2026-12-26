@@ -30,6 +30,7 @@ Item {
   readonly property var installed: hunter ? hunter.installed : []
   readonly property var updates: hunter ? hunter.updates : ({})
   readonly property var checks: hunter ? hunter.checks : ({})
+  readonly property var held: hunter ? hunter.held : ({})
   readonly property string busy: hunter ? hunter.busy : ""
   readonly property string busyTarget: hunter ? hunter.busyTarget : ""
   readonly property string error: hunter ? hunter.error : ""
@@ -128,7 +129,7 @@ Item {
     if (game.installedAs !== "") play(game.installedAs)
     else if (!result) hunter.check(game.repo)
     // Enter only adds a clean check; a game with warnings needs a deliberate click on "Add anyway".
-    else if (result.ok && result.warnings.length === 0) hunter.add(game.repo)
+    else if (result.ok && result.warnings.length === 0) hunter.add(game.repo, result.commit)
   }
 
   function move(dx, dy) {
@@ -479,7 +480,7 @@ Item {
               enabled: root.busy === ""
               opacity: enabled ? 1 : 0.4
               tooltipText: "Install into ~/Games/vibes. It opens when it is done."
-              onClicked: root.hunter.add(card.modelData.repo)
+              onClicked: root.hunter.add(card.modelData.repo, card.result.commit)
             }
             Text {
               textFormat: Text.PlainText
@@ -591,7 +592,8 @@ Item {
           Text {
             textFormat: Text.PlainText
             width: parent.width
-            text: row.modelData.fromGithub ? row.modelData.repo : "made here, not on GitHub"
+            text: root.held[row.modelData.name] ? "Update waiting: " + root.held[row.modelData.name]
+                  : row.modelData.fromGithub ? row.modelData.repo : "made here, not on GitHub"
             elide: Text.ElideRight
             color: root.foreground
             opacity: 0.6
@@ -611,11 +613,20 @@ Item {
             onClicked: root.play(row.modelData.name)
           }
           Button {
-            text: "Update all"
+            text: "Update"
             foreground: root.foreground
-            visible: row.modelData.fromGithub && !!root.updates[row.modelData.name]
+            visible: row.modelData.fromGithub && !!root.updates[row.modelData.name] && !root.held[row.modelData.name]
             enabled: root.busy === ""
-            onClicked: root.hunter.updateAll()
+            tooltipText: "Checks the new version first, then updates"
+            onClicked: root.hunter.updateGames(row.modelData.name, false)
+          }
+          Button {
+            text: "Update anyway"
+            foreground: root.foreground
+            visible: row.modelData.fromGithub && !!root.held[row.modelData.name]
+            enabled: root.busy === ""
+            tooltipText: root.held[row.modelData.name] || ""
+            onClicked: root.hunter.updateGames(row.modelData.name, true)
           }
           Button {
             text: root.confirmRemove === row.modelData.name ? "Really remove?" : "Remove"

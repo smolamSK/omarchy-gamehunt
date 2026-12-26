@@ -30,6 +30,7 @@ Item {
   property var installed: []
   property var updates: ({})    // name -> true when upstream has newer commits
   property var checks: ({})     // repo -> check result
+  property var held: ({})       // game name -> why its update waits for a decision
   property string busy: ""      // "", "search", "check", "add", "remove", "updates", "update"
   property string busyTarget: ""
   property string error: ""
@@ -60,10 +61,21 @@ Item {
 
   function search(force) { return start("search", "", force ? ["search", "--refresh"] : ["search"], 120) }
   function check(repo) { return repoPattern.test(repo) && start("check", repo, ["check", repo], 90) }
-  function add(repo) { return repoPattern.test(repo) && start("add", repo, ["add", repo], 300) }
+  // The commit the user was shown the check of; the script installs exactly that one.
+  readonly property var commitPattern: /^[0-9a-f]{40}$/
+  function add(repo, commit) {
+    if (!repoPattern.test(repo) || !commitPattern.test(commit || "")) return false
+    return start("add", repo, ["add", repo, commit], 300)
+  }
   function remove(name) { return namePattern.test(name) && start("remove", name, ["remove", name], 60) }
   function checkUpdates() { return start("updates", "", ["updates"], 180) }
-  function updateAll() { return start("update", "", ["update"], 600) }
+  // Each upstream commit is checked first; games with warnings are held until accepted.
+  function updateGames(name, accept) {
+    var args = ["update"]
+    if (name) { if (!namePattern.test(name)) return false; args.push(name) }
+    if (accept) args.push("--accept-warnings")
+    return start("update", name || "", args, 900)
+  }
 
   // Screenshots come from each game's README, a few at a time, without blocking Check and Add.
   function fetchPreviews() {
@@ -135,6 +147,7 @@ Item {
           var next = Object.assign({}, root.checks)
           next[target] = {
             ok: result.ok === true,
+            commit: commitPattern.test(result.commit || "") ? result.commit : "",
             name: root.clean(result.name, 80),
             blockers: (result.blockers || []).slice(0, 12).map(function(s) { return root.clean(s, 200) }),
             warnings: (result.warnings || []).slice(0, 12).map(function(s) { return root.clean(s, 200) }),
@@ -156,8 +169,25 @@ Item {
       } else if (kind === "remove") {
         root.notice = "Removed " + target
       } else if (kind === "update") {
-        root.updates = ({})
-        root.notice = "Games updated"
+        try {
+          var results = JSON.parse(String(out.text || "").trim() || "[]")
+          var nextUpdates = Object.assign({}, root.updates), nextHeld = Object.assign({}, root.held)
+          var done = 0, waiting = 0, failed = []
+          results.forEach(function(r) {
+            if (!root.namePattern.test(r.name || "")) return
+            var why = (r.reasons || []).slice(0, 4).map(function(x) { return root.clean(x, 160) }).join("; ")
+            if (r.status === "updated" || r.status === "current") { delete nextUpdates[r.name]; delete nextHeld[r.name]; if (r.status === "updated") done++ }
+            else if (r.status === "held") { nextHeld[r.name] = why; waiting++ }
+            else if (r.status === "blocked" || r.status === "failed") failed.push(r.name + ": " + why)
+          })
+          root.updates = nextUpdates
+          root.held = nextHeld
+          var parts = []
+          if (done) parts.push(done + " updated")
+          if (waiting) parts.push(waiting + " waiting for your decision")
+          if (failed.length) root.error = failed.join("  ·  ")
+          root.notice = parts.length ? parts.join(", ") : (failed.length ? "" : "Everything is up to date")
+        } catch (e) { root.error = "unreadable update result" }
       }
       root.busy = ""
       root.busyTarget = ""
