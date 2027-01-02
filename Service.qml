@@ -26,6 +26,9 @@ Item {
   readonly property var localIconPattern: /^\/[^\0]*\/Games\/vibes\/[a-z0-9-]+\/icon\.svg$/
   readonly property var namePattern: /^[a-z0-9][a-z0-9-]{0,80}$/
 
+  readonly property var playersPattern: /^\d{1,2}(-\d{1,2})?$/
+  readonly property var inputWords: ["keyboard", "mouse", "gamepad", "touch"]
+
   property var games: []        // search results, each with installedAs
   property var installed: []
   property var updates: ({})    // name -> true when upstream has newer commits
@@ -43,6 +46,9 @@ Item {
   function clean(text, max) {
     return String(text || "").replace(/[\u0000-\u001f]/g, " ").slice(0, max)
   }
+
+  function players(text) { return playersPattern.test(text || "") ? String(text) : "" }
+  function inputs(list) { return inputWords.filter(function(w) { return Array.isArray(list) && list.indexOf(w) >= 0 }) }
 
   function lastMessage(text) {
     var lines = String(text || "").split("\n").filter(function(l) { return l.indexOf("omarchy-gamehunt: ") === 0 })
@@ -128,6 +134,9 @@ Item {
         updated: clean(g.updated, 25),
         license: clean(g.license, 30),
         category: clean(g.category, 20) || "Other",
+        adult: clean(g.adult, 120),  // why the game is for adults, in its author's words; "" if not stated
+        players: players(g.players),
+        input: inputs(g.input),
         topics: (g.topics || []).slice(0, 8).map(function(t) { return clean(t, 30) }),
         preview: previewPattern.test(g.preview || "") ? g.preview : "",
         installedAs: namePattern.test(g.installedAs || "") ? g.installedAs : ""
@@ -188,6 +197,9 @@ Item {
             ok: result.ok === true,
             commit: commitPattern.test(result.commit || "") ? result.commit : "",
             name: root.clean(result.name, 80),
+            adult: root.clean(result.adult, 120),
+            players: root.players(result.players),
+            input: root.inputs(result.input),
             blockers: (result.blockers || []).slice(0, 12).map(function(s) { return root.clean(s, 200) }),
             warnings: (result.warnings || []).slice(0, 12).map(function(s) { return root.clean(s, 200) }),
             info: (result.info || []).slice(0, 12).map(function(s) { return root.clean(s, 200) })

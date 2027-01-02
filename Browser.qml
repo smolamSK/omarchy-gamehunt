@@ -54,10 +54,28 @@ Item {
     return query.toLowerCase().split(/\s+/).filter(function(w) { return w !== "" })
   }
 
+  // "1-2" is for two players too.
+  function playableBy(players, count) {
+    var range = players.split("-").map(Number)
+    return count >= range[0] && count <= range[range.length - 1]
+  }
+
+  function playersText(players) {
+    return players === "" ? "" : players.replace("-", "–") + (players === "1" ? " player" : " players")
+  }
+
   function matches(game, words) {
     var hay = (game.name + " " + game.owner + " " + game.description + " " + game.category + " "
-               + game.topics.join(" ")).toLowerCase()
-    for (var i = 0; i < words.length; i++) if (hay.indexOf(words[i]) < 0) return false
+               + game.topics.join(" ") + (game.adult !== "" ? " adults" : "")
+               + " " + game.input.join(" ") + " " + playersText(game.players) + " " + game.players).toLowerCase()
+    var players = game.players
+    for (var i = 0; i < words.length; i++) {
+      // "2 players" is one question to a game that states its players; for the others it is two words.
+      if (players !== "" && /^\d+$/.test(words[i]) && /^players?$/.test(words[i + 1] || "")) {
+        if (!playableBy(players, Number(words[i]))) return false
+        i++
+      } else if (hay.indexOf(words[i]) < 0) return false
+    }
     return true
   }
 
@@ -127,6 +145,26 @@ Item {
     if (!result) return ""
     return result.blockers.map(function(s) { return "✗ " + s })
       .concat(result.warnings.map(function(s) { return "! " + s })).join("   ")
+  }
+
+  // What the author states about a game: in the checked commit, or else in the list. Only for showing:
+  // search and sorting keep to the list, so that a check never moves a card.
+  function stated(game, field) {
+    var result = checks[game.repo]
+    return result && result[field].length ? result[field] : game[field]
+  }
+
+  // "1–2 players · gamepad". Keyboard and mouse are no news on a computer, so they are left out.
+  function playInfo(game) {
+    var news = stated(game, "input").filter(function(w) { return w === "gamepad" || w === "touch" })
+    return [playersText(stated(game, "players")), news.join(", ")].filter(function(s) { return s !== "" }).join(" · ")
+  }
+
+  // The author's own word, not a finding: it never makes "Add" into "Add anyway" and never stops Enter.
+  function adultNote(game) {
+    var result = checks[game.repo]
+    var why = result ? result.adult : ""
+    return why !== "" ? "For adults, the author says: " + why : ""
   }
 
   // Cards sliding under a pointer that lies still must not take the cursor from the keyboard.
@@ -415,6 +453,28 @@ Item {
               }
             }
 
+            // In a corner of its own: the top two can meet on a narrow card.
+            Rectangle {
+              visible: root.stated(card.modelData, "adult") !== ""
+              anchors.left: parent.left
+              anchors.bottom: parent.bottom
+              anchors.margins: Style.space(6)
+              radius: Style.space(4)
+              width: adultTag.implicitWidth + Style.space(10)
+              height: adultTag.implicitHeight + Style.space(4)
+              color: Qt.rgba(0, 0, 0, 0.6)
+
+              Text {
+                id: adultTag
+                textFormat: Text.PlainText
+                anchors.centerIn: parent
+                text: "Adults"
+                color: "white"
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+              }
+            }
+
             Rectangle {
               visible: card.here
               anchors.right: parent.right
@@ -459,8 +519,11 @@ Item {
             Text {
               textFormat: Text.PlainText
               width: parent.width
-              text: "★ " + card.modelData.stars + "  ·  " + card.modelData.owner
-                    + (card.modelData.updated ? "  ·  " + root.ago(card.modelData.updated) : "")
+              // With players and controls the line is set tighter, and the age is the first to be cut.
+              readonly property string info: root.playInfo(card.modelData)
+              readonly property string dot: info !== "" ? " · " : "  ·  "
+              text: "★ " + card.modelData.stars + dot + card.modelData.owner + (info !== "" ? dot + info : "")
+                    + (card.modelData.updated ? dot + root.ago(card.modelData.updated) : "")
               elide: Text.ElideRight
               color: root.foreground
               opacity: 0.6
@@ -523,6 +586,7 @@ Item {
               enabled: root.busy === ""
               opacity: enabled ? 1 : 0.4
               tooltipText: (root.findings(card.result) ? root.findings(card.result).split("   ").join("\n") + "\n" : "")
+                           + (root.adultNote(card.modelData) ? root.adultNote(card.modelData) + "\n" : "")
                            + "Install into ~/Games/vibes. It opens when it is done."
               onClicked: root.hunter.add(card.modelData.repo, card.result.commit)
             }
@@ -730,7 +794,8 @@ Item {
         width: parent.width
         visible: text !== ""
         text: root.tab === "browse" && root.current && root.current.installedAs === ""
-              ? root.findings(root.checks[root.current.repo]) : ""
+              ? [root.findings(root.checks[root.current.repo]), root.adultNote(root.current)]
+                .filter(function(s) { return s !== "" }).join("   ") : ""
         wrapMode: Text.Wrap
         color: root.foreground
         opacity: 0.9

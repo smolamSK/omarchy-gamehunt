@@ -3,7 +3,8 @@
 # omarchy-gamehunt: find Game Vibes games on GitHub, check them, add and remove them.
 #
 #   search [--refresh]   Look for games on GitHub (cached for 6 hours); prints JSON
-#   previews             Download a screenshot for each found game (from its README); prints JSON
+#   previews             Download a screenshot for each found game (from its README), and read the
+#                        tags in its page; prints JSON
 #   check OWNER/REPO [SHA]  Inspect one exact commit (default: the branch tip, resolved to its SHA); prints JSON
 #   add OWNER/REPO [SHA] Check that commit, then install exactly that commit (blocked if the check fails)
 #   remove NAME          Remove a game that was installed from GitHub (never work that exists only here)
@@ -34,6 +35,7 @@ MAX_HTML=$((6 * 1024 * 1024))     # largest index.html we accept
 MAX_REPO_KB=$((40 * 1024))        # largest repository (GitHub reports KB)
 MAX_FILES=400
 MAX_IMG=$((3 * 1024 * 1024))     # largest screenshot we keep
+TAGS_IN=$((16 * 1024))            # how much of a page is searched for its tags
 UA="omarchy-gamehunt"
 
 die() { echo "omarchy-gamehunt: $*" >&2; exit 1; }
@@ -161,6 +163,31 @@ cmd_installed() {
   printf '%s\n' "$out"
 }
 
+# -------------------------------------------------------------------- tags
+
+# The categories: the word a game's tag uses, and the name shown (as in categorize below).
+KINDS='{"board": "Board & Card", "puzzle": "Puzzle", "racing": "Racing", "shooter": "Shooter",
+  "platformer": "Platformer", "strategy": "Strategy", "simulation": "Sim & Idle",
+  "adventure": "Adventure", "arcade": "Arcade", "other": "Other"}'
+
+# read_tags: a game's page on stdin; prints what its <meta name="game-..." content="..."> tags say,
+# as one line of JSON. They are optional, and a value that isn't known is the same as none.
+read_tags() {
+  head -c "$TAGS_IN" | jq -Rsc --argjson kinds "$KINDS" '
+    def tag($name): [match("<meta name=\"game-\($name)\" content=\"([^\"\n]*)\"").captures[0].string][0] // "";
+    def decode: gsub("&(?<c>amp|lt|gt|quot|#39);"; {amp: "&", lt: "<", gt: ">", quot: "\"", "#39": "\u0027"}[.c]);
+    { category: ($kinds[tag("category")] // ""),
+      # Why the game is for adults. No invisible characters, which could reorder or hide text.
+      adult: (tag("adult") | decode | gsub("\\p{Cf}"; "") | gsub("[\\p{Cc}\\s]+"; " ") | gsub("^ | $"; "")
+        | if ascii_downcase | IN("", "no", "false", "0") then "" else .[0:120] end),
+      # How many people can play at one computer: N or N-M.
+      players: (tag("players") | if test("^[1-9][0-9]?(-[1-9][0-9]?)?\\z")
+        and (split("-") | map(tonumber) | length == 1 or .[0] < .[1]) then . else "" end),
+      # What the whole game can be played with.
+      input: ([tag("input") | splits(" +")] as $said
+        | ["keyboard", "mouse", "gamepad", "touch"] | map(select(IN($said[])))) }'
+}
+
 # ------------------------------------------------------------------- search
 
 # Queries: the topics people tag games with, and the naming convention the
@@ -188,7 +215,7 @@ search_once() {
     # First matching rule wins; the order puts the specific kinds before the broad ones.
     def categorize:
       ([.name, .description, ((.topics // []) | join(" "))] | map(. // "") | join(" ") | ascii_downcase) as $t
-      | if   ($t | test("solitaire|chess|checkers|mahjong|poker|blackjack|card game|board game|sudoku|minesweeper|domino|backgammon|tetris|2048|canasta|rummy|contract bridge|\\bcards?\\b")) then "Board & Card"
+      | if   ($t | test("solitaire|chess|checkers|mahjong|poker|blackjack|card game|board[ -]game|sudoku|minesweeper|domino|backgammon|tetris|2048|canasta|rummy|contract bridge|\\bcards?\\b")) then "Board & Card"
         elif ($t | test("puzzle|maze|match-3|match 3|sokoban|\\blogic\\b|word game|brain")) then "Puzzle"
         elif ($t | test("racing|racer|drift|kart|driving|\\bcar\\b|rally|redline")) then "Racing"
         elif ($t | test("fps|shooter|shoot|asteroid|space invaders|bullet|turret|blaster|arena")) then "Shooter"
@@ -252,10 +279,14 @@ cmd_status() {
   inst=$(cmd_installed)
   local previews
   previews=$(preview_map)
-  jq -c --argjson inst "$inst" --argjson previews "$previews" '
+  jq -c --argjson inst "$inst" --argjson previews "$previews" --slurpfile tags <(tags_map) '
     ($inst | map(select(.repo != "")) | map({key: (.repo | ascii_downcase), value: .name}) | from_entries) as $byrepo
-    | { games: [ .[] | . + { installedAs: ($byrepo[(.repo | ascii_downcase)] // ""),
-                              preview: ($previews[.repo] // "") } ],
+    | { games: [ .[] | ($tags[0][.repo] // {}) as $own
+                  | . + { installedAs: ($byrepo[(.repo | ascii_downcase)] // ""),
+                          preview: ($previews[.repo] // ""),
+                          category: (if ($own.category // "") != "" then $own.category else .category end),
+                          adult: ($own.adult // ""),
+                          players: ($own.players // ""), input: ($own.input // []) } ],
         installed: $inst }' <<<"$results"
 }
 
@@ -274,6 +305,18 @@ preview_map() {
     repo=${f##*/}; repo=${repo%.img}; repo=${repo/__//}
     valid_repo "$repo" && printf '%s\n%s\n' "$repo" "$f"
   done | jq -Rnc '[inputs] | [range(0; length; 2) as $i | {key: .[$i], value: .[$i + 1]}] | from_entries'
+}
+
+# repo -> what the tags in its page say, for the pages that were read. An unreadable answer is skipped.
+tags_map() {
+  local f repo said
+  for f in "$PREVIEWS"/*.tags; do
+    [[ -f $f ]] || continue
+    repo=${f##*/}; repo=${repo%.tags}; repo=${repo/__//}
+    said=""
+    IFS= read -r said 2>/dev/null <"$f"
+    valid_repo "$repo" && printf '%s\n%s\n' "$repo" "$said"
+  done | jq -Rnc '[inputs] | [range(0; length; 2) as $i | {key: .[$i], value: (.[$i + 1] | fromjson? | objects)}] | from_entries'
 }
 
 # Fetch URL into FILE if it is a small PNG, JPEG, WebP or GIF.
@@ -334,22 +377,45 @@ preview_one() {
   : >"$dest.none"
 }
 
+# tags_one REPO UPDATED: leave REPO.tags, unless it is newer than the game's last change (in seconds).
+# GitHub may serve the old page for 5 minutes after a change, so an answer that soon doesn't count.
+tags_one() {
+  local repo=$1 updated=$2 dest tmp answer
+  valid_repo "$repo" && [[ $updated =~ ^[0-9]+$ ]] || return 0
+  dest=$(preview_file "$repo").tags
+  if [[ -f $dest ]] && (( $(stat -c %Y "$dest") >= updated + 300 )); then return 0; fi
+  tmp=$(mktemp "$PREVIEWS/.part.XXXXXX") || return 0
+  # As above, only a real answer counts.
+  answer=$(curl -sSL --max-time 5 --max-filesize "$MAX_HTML" --proto '=https' --proto-redir '=https' -A "$UA" \
+    -r "0-$((TAGS_IN - 1))" -w '\n%{http_code}' "https://raw.githubusercontent.com/$repo/HEAD/index.html" -o "$tmp" 2>/dev/null) || answer=""
+  case ${answer##*$'\n'} in
+  200 | 206) answer=$(read_tags <"$tmp") ;;
+  404) answer=$(read_tags </dev/null) ;;
+  *) answer="" ;;
+  esac
+  [[ -n $answer ]] && printf '%s\n' "$answer" >"$tmp" && mv "$tmp" "$dest" && return 0
+  rm -f "$tmp"
+}
+
 cmd_previews() {
   mkdir -p "$PREVIEWS"
   [[ -f $CACHE/results.json ]] || cmd_search >/dev/null || exit 1
   say "fetching screenshots"
-  export -f preview_one preview_file fetch_image readme_images valid_repo
-  export PREVIEWS PREVIEW_TTL MAX_IMG UA
+  export -f preview_one preview_file fetch_image readme_images valid_repo tags_one read_tags
+  export PREVIEWS PREVIEW_TTL MAX_IMG UA MAX_HTML TAGS_IN KINDS
   # Left-overs of interrupted downloads go, and so do old pictures, to be fetched afresh.
   find "$PREVIEWS" -name '.part.*' -mmin +10 -delete 2>/dev/null
   find "$PREVIEWS" \( -name '*.img' -o -name '*.none' \) -mtime +30 -delete 2>/dev/null
   jq -r '.[].repo' "$CACHE/results.json" | xargs -P 4 -I{} bash -c 'preview_one "$1"' _ {}
+  # Afterwards, so that a slow network doesn't cost the screenshots their time.
+  jq -r '.[] | "\(.repo) \((.updated | fromdateiso8601)? // 0)"' "$CACHE/results.json" \
+    | xargs -P 4 -n 2 bash -c 'tags_one "$1" "$2"' _
   preview_map
 }
 
 # ------------------------------------------------------------------- check
 
-# check REPO: print {repo, name, ok, blockers[], warnings[], info[]}.
+# check REPO: print {repo, name, ok, blockers[], warnings[], info[]} and what the page's tags say.
 cmd_check() {
   local repo=${1:-} want=${2:-}
   valid_repo "$repo" || die "that is not an owner/repository name"
@@ -404,6 +470,8 @@ cmd_check() {
   fi
 
   # Read the page itself, and flag what a game shouldn't need.
+  local said
+  said=$(read_tags </dev/null)
   if (( ${#blockers[@]} == 0 )); then
     local page
     page=$(mktemp) || die "no temporary file"
@@ -418,6 +486,8 @@ cmd_check() {
       grep -zEq '\beval\s*\(|\bFunction\s*\(' "$page" && warnings+=("Runs code built at runtime (eval)")
       grep -zEq 'document\.cookie|indexedDB|navigator\.clipboard|window\.open|location\.(assign|replace)\s*\(|\blocation(\.href)?\s*=[^=]' "$page" \
         && warnings+=("Touches cookies, the clipboard, or navigates away")
+      # The author's word, so it is shown, and is never a warning.
+      said=$(read_tags <"$page")
       info+=("index.html is $(( $(stat -c %s "$page") / 1024 )) KB")
     else
       rm -f "$page"
@@ -428,10 +498,10 @@ cmd_check() {
 
   local ok=true
   (( ${#blockers[@]} )) && ok=false
-  jq -cn --arg repo "$repo" --arg name "$name" --arg commit "$sha" --arg branch "$branch" --argjson ok "$ok" \
+  jq -cn --arg repo "$repo" --arg name "$name" --arg commit "$sha" --arg branch "$branch" --argjson ok "$ok" --argjson said "$said" \
     --arg b "$(printf '%s\n' "${blockers[@]:-}")" --arg w "$(printf '%s\n' "${warnings[@]:-}")" --arg i "$(printf '%s\n' "${info[@]:-}")" '
     def lines: split("\n") | map(select(. != ""));
-    {repo: $repo, name: $name, commit: $commit, branch: $branch, ok: $ok, blockers: ($b|lines), warnings: ($w|lines), info: ($i|lines)}'
+    {repo: $repo, name: $name, commit: $commit, branch: $branch, ok: $ok, blockers: ($b|lines), warnings: ($w|lines), info: ($i|lines)} + $said'
 }
 
 # --------------------------------------------------------------- add / remove
