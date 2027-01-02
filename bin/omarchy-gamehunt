@@ -215,7 +215,7 @@ search_once() {
     # First matching rule wins; the order puts the specific kinds before the broad ones.
     def categorize:
       ([.name, .description, ((.topics // []) | join(" "))] | map(. // "") | join(" ") | ascii_downcase) as $t
-      | if   ($t | test("solitaire|chess|checkers|mahjong|poker|blackjack|card game|board game|sudoku|minesweeper|domino|backgammon|tetris|2048|canasta|rummy|contract bridge|\\bcards?\\b")) then "Board & Card"
+      | if   ($t | test("solitaire|chess|checkers|mahjong|poker|blackjack|card game|board[ -]game|sudoku|minesweeper|domino|backgammon|tetris|2048|canasta|rummy|contract bridge|\\bcards?\\b")) then "Board & Card"
         elif ($t | test("puzzle|maze|match-3|match 3|sokoban|\\blogic\\b|word game|brain")) then "Puzzle"
         elif ($t | test("racing|racer|drift|kart|driving|\\bcar\\b|rally|redline")) then "Racing"
         elif ($t | test("fps|shooter|shoot|asteroid|space invaders|bullet|turret|blaster|arena")) then "Shooter"

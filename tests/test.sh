@@ -272,12 +272,13 @@ rm "$T/src/$R/index.html"; publish $R; is "a page that is gone says nothing" "$(
 }
 
 test_search() {
-jq -n --arg pad "$(head -c 3000 /dev/zero | tr '\0' x)" '{items: ([range(100) | {full_name: "me/omarchy-g\(.)-game", name: "omarchy-g\(.)-game", owner: {login: "me"}, stargazers_count: ., pad: $pad}]
+jq -n --arg pad "$(head -c 3000 /dev/zero | tr '\0' x)" '{items: ([range(100) | {full_name: "me/omarchy-g\(.)-game", name: "omarchy-g\(.)-game", owner: {login: "me"}, stargazers_count: ., pad: $pad, topics: (if . == 1 then ["board-game"] else null end)}]
   + [{full_name: "me/omarchy-foo-game", name: "omarchy-foo-game", owner: {login: "me"}, description: "<img src=x>", topics: ["omarchy-game"]},
      {full_name: "me/omarchy-hunt", name: "omarchy-hunt", owner: {login: "me"}, topics: ["game-vibes", "omarchy-plugin"]},
      {full_name: "me/omarchy-secret-game", name: "omarchy-secret-game", owner: {login: "me"}, private: true}])}' >"$T/search.json"
 (( $(stat -c %s "$T/search.json") > 131072 )) && ok "(the answer is larger than one argument may be)"
 json search; is "all games, no plugins, nothing private" "$(jq -r 'length' <<<"$OUT")" 101
+is "the topic board-game is recognised" "$(jq -r '.[] | select(.name == "omarchy-g1-game") | .category' <<<"$OUT")" "Board & Card"
 rm -f "$XDG_CACHE_HOME/omarchy-gamehunt/results.json"; export SEARCH_FAIL=1; json search
 is "a partial answer is shown" "$(jq -r 'length' <<<"$OUT")" 101
 unset SEARCH_FAIL; : >"$LOG"; json search; is "and asked again next time" "$(grep -c search/ "$LOG")" 4
