@@ -19,15 +19,19 @@ The check is a heuristic, not a sandbox. A game is JavaScript that runs in your 
 
 ## For game authors
 
-Two optional lines at the top of a game's `index.html` tell Game Hunter more about it:
+Four optional lines at the top of a game's `index.html` tell Game Hunter more about it:
 
 ```html
 <meta name="game-category" content="racing">
 <meta name="game-adult" content="Comic violence and a lot of blood">
+<meta name="game-players" content="1-2">
+<meta name="game-input" content="keyboard mouse gamepad">
 ```
 
 - `game-category` is one of `board`, `puzzle`, `racing`, `shooter`, `platformer`, `strategy`, `simulation`, `adventure`, `arcade` or `other`, and replaces the guess.
 - `game-adult` says in a few words (120 characters at most) why the game is for adults. Leave it out if it isn't.
+- `game-players` is how many people can play at one computer, such as `1` or `1-4`.
+- `game-input` lists what the whole game can be played with: `keyboard`, `mouse`, `gamepad`, `touch`.
 
 Write each tag on one line, exactly in this form, within the first 16 KB of the page. They are the author's word, not a finding of the check: they never block a game or hold an update. A game without `game-adult` hasn't said anything; that doesn't make it suitable for children.
 

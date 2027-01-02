@@ -179,7 +179,13 @@ read_tags() {
     { category: ($kinds[tag("category")] // ""),
       # Why the game is for adults. No invisible characters, which could reorder or hide text.
       adult: (tag("adult") | decode | gsub("\\p{Cf}"; "") | gsub("[\\p{Cc}\\s]+"; " ") | gsub("^ | $"; "")
-        | if ascii_downcase | IN("", "no", "false", "0") then "" else .[0:120] end) }'
+        | if ascii_downcase | IN("", "no", "false", "0") then "" else .[0:120] end),
+      # How many people can play at one computer: N or N-M.
+      players: (tag("players") | if test("^[1-9][0-9]?(-[1-9][0-9]?)?\\z")
+        and (split("-") | map(tonumber) | length == 1 or .[0] < .[1]) then . else "" end),
+      # What the whole game can be played with.
+      input: ([tag("input") | splits(" +")] as $said
+        | ["keyboard", "mouse", "gamepad", "touch"] | map(select(IN($said[])))) }'
 }
 
 # ------------------------------------------------------------------- search
@@ -279,7 +285,8 @@ cmd_status() {
                   | . + { installedAs: ($byrepo[(.repo | ascii_downcase)] // ""),
                           preview: ($previews[.repo] // ""),
                           category: (if ($own.category // "") != "" then $own.category else .category end),
-                          adult: ($own.adult // "") } ],
+                          adult: ($own.adult // ""),
+                          players: ($own.players // ""), input: ($own.input // []) } ],
         installed: $inst }' <<<"$results"
 }
 

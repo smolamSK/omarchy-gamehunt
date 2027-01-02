@@ -238,6 +238,10 @@ is "a long reason is cut" "$(says "$(tag adult "${pad:0:500}")")" "|${pad:0:120}
 is "a hostile reason is only text" "$(says "$(tag adult '$(touch $T/owned) `touch $T/owned`; &lt;img src=x&gt;')")" '|$(touch $T/owned) `touch $T/owned`; <img src=x>'
 [[ ! -e $T/owned ]] && ok "and nothing of it runs" || bad "and nothing of it runs"
 is "control and format characters go" "$(says "$(tag adult $'a\tb\e[31m\xe2\x80\xaec')")" "|a b [31mc"
+plays() { publish $R index.html "$(tag players "$1")"$'\n'"$(tag input "$2")"$'\n'"$PAGE"; json check $R; jq -r '"\(.players)|\(.input | join(" "))"' <<<"$OUT"; }
+is "players and input" "$(plays 1-2 "gamepad  keyboard joystick gamepad")" "1-2|keyboard gamepad"
+is "one number of players" "$(plays 12 "")" "12|"
+for a in 0 100 2-1 2-2 1- 1-2-3 two; do is "not a number of players: '$a'" "$(plays "$a" Mouse)" "|"; done
 fresh $R; says "$(tag adult Blood)" >/dev/null; json check $R
 is "a reason is no warning" "$(jq -c '[.adult, .ok, .warnings]' <<<"$OUT")" '["Blood",true,[]]'
 json update foo; is "and holds no update" "$(jq -r '.[0].status' <<<"$OUT")" updated
@@ -249,12 +253,13 @@ listed 2026-01-01T00:00:00Z
 is "before a page is read, the guess is shown" "$(status)" "Puzzle|"
 is "then what the page says; the guess stays without a category" "$(lists)" "Puzzle|Blood"
 has "only the top of the page is asked for" "$(<"$LOG")" "-r 0-16383"
-publish $R index.html "$(tag category racing)"
+publish $R index.html "$(tag category racing)"$'\n'"$(tag players 2)"$'\n'"$(tag input touch)"
 is "a game that didn't change isn't read again" "$(lists)" "Puzzle|Blood"
 listed 2099-01-01T00:00:00Z
 export OFFLINE=1; is "being offline leaves the old answer" "$(lists)" "Puzzle|Blood"; unset OFFLINE
 export RAW_CODE=503; is "and so does a server error" "$(lists)" "Puzzle|Blood"; unset RAW_CODE
 is "a changed game is read again" "$(lists)" "Racing|"
+is "with its players and input" "$(jq -c '.games[0] | [.players, .input]' <<<"$(json status; echo "$OUT")")" '["2",["touch"]]'
 publish $R index.html "$(tag category shooter)"
 listed "$(date -u -d '1 minute ago' +%FT%TZ)"
 is "a page read within 5 minutes of a change is read again" "$(lists)" "Shooter|"
