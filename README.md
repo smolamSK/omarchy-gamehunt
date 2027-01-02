@@ -6,8 +6,8 @@ A gamepad appears in the bar. Click it for a keyboard-driven panel; right-click 
 
 The panel:
 
-- A grid of games with a **screenshot** (taken from the repository's README when it has one), category, stars and last update.
-- **Search** by just typing (name, author, description, topics). **Categories** (Arcade, Puzzle, Shooter, Board & Card, Racing, Platformer, Strategy, Sim & Idle, Adventure, Other, Installed) are what the game's own page says, or else guessed from the repository's name, description and topics. **Sort** by stars, newest or name.
+- A grid of games with a **screenshot** (taken from the repository's README when it has one), category, stars and last update. An **Adults** badge marks a game whose author says it is for adults.
+- **Search** by just typing (name, author, description, topics, or `adults`). **Categories** (Arcade, Puzzle, Shooter, Board & Card, Racing, Platformer, Strategy, Sim & Idle, Adventure, Other, Installed) are what the game's own page says, or else guessed from the repository's name, description and topics. **Sort** by stars, newest or name.
 - Keys: arrows move, Enter checks, then adds (or plays an installed game), Tab cycles categories, Esc clears the search and then closes.
 - **Check** inspects a repository without installing it: an `index.html` at the root, size, symlinks, scripts and binaries, a licence and an icon. It also scans the game page for network use, code loaded from the internet, `eval`, and cookie, clipboard or navigation use. The findings for the highlighted card appear at the bottom.
 - **Add** appears after a check with no blockers. The check reads one exact commit, and Add installs exactly that commit (never whatever the branch has become since). With warnings it reads "Add anyway". The game is cloned on its default branch, so `git pull` and `omarchy games vibes update` keep working.

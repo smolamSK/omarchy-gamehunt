@@ -128,6 +128,7 @@ Item {
         updated: clean(g.updated, 25),
         license: clean(g.license, 30),
         category: clean(g.category, 20) || "Other",
+        adult: clean(g.adult, 120),  // why the game is for adults, in its author's words; "" if not stated
         topics: (g.topics || []).slice(0, 8).map(function(t) { return clean(t, 30) }),
         preview: previewPattern.test(g.preview || "") ? g.preview : "",
         installedAs: namePattern.test(g.installedAs || "") ? g.installedAs : ""
@@ -188,6 +189,7 @@ Item {
             ok: result.ok === true,
             commit: commitPattern.test(result.commit || "") ? result.commit : "",
             name: root.clean(result.name, 80),
+            adult: root.clean(result.adult, 120),
             blockers: (result.blockers || []).slice(0, 12).map(function(s) { return root.clean(s, 200) }),
             warnings: (result.warnings || []).slice(0, 12).map(function(s) { return root.clean(s, 200) }),
             info: (result.info || []).slice(0, 12).map(function(s) { return root.clean(s, 200) })
