@@ -5,7 +5,7 @@
 # Run: tests/test.sh [SECTION]. Without one, every section runs at the same time, each in its own folder.
 
 set -u
-SECTIONS=(add work_a work_b replace owner updates links check search)
+SECTIONS=(add work_a work_b replace owner updates links check tags search)
 if (( ! $# )); then
   logs=$(mktemp -d)
   for s in "${SECTIONS[@]}"; do "$0" "$s" >"$logs/$s" 2>&1 & pids+=($!); done
@@ -33,7 +33,7 @@ for ((i = 0; i < $#; i++)); do
   case ${args[i]} in -o) out=${args[i+1]} ;; -w) w=1 ;; https://*) url=${args[i]} ;; esac
 done
 [[ -z ${OFFLINE:-} ]] || exit 6
-answer() { if [[ -n $out ]]; then cat >"$out"; else cat; fi; [[ -z $w ]] || printf '\n200'; }
+answer() { if [[ -n $out ]]; then cat >"$out"; else cat; fi; [[ -z $w ]] || printf '\n%s' "${1:-200}"; }
 missing() { [[ -n $w ]] && { printf '\n404'; exit 0; }; exit 22; }
 case $url in
 https://api.github.com/search/*)
@@ -51,6 +51,7 @@ https://api.github.com/repos/*)
   esac ;;
 https://raw.githubusercontent.com/*)
   [[ -z ${RAW_FAIL:-} ]] || exit 22
+  [[ -z ${RAW_CODE:-} ]] || { answer "$RAW_CODE" <<<"no page"; exit 0; }
   p=${url#https://raw.githubusercontent.com/}; IFS=/ read -r o r sha path <<<"$p"
   [[ $sha == HEAD ]] && sha=main
   git -C "$GH/$o/$r.git" cat-file -e "$sha:$path" 2>/dev/null || missing
@@ -217,6 +218,52 @@ for a in 'a/b;id' '../x' 'a/..' '-x/y' ''; do run check "$a"; is "refuses the na
 run check $R deadbeef; is "refuses a short commit" "$RC" 1
 run remove ../foo; is "refuses a path" "$RC" 1
 
+}
+
+test_tags() {
+local cache="$XDG_CACHE_HOME/omarchy-gamehunt" file pad
+file="$cache/previews/${R/\//__}.tags"
+mkdir -p "$cache"
+tag() { printf '<meta name="game-%s" content="%s">' "$1" "$2"; }
+says() { publish $R index.html "$1"$'\n'"$PAGE"; json check $R; jq -r '"\(.category)|\(.adult)"' <<<"$OUT"; }
+is "a page without tags" "$(says "")" "|"
+is "a category and a reason" "$(says "$(tag category board)"$'\n'"$(tag adult "Blood &amp;lt; gore")")" "Board & Card|Blood &lt; gore"
+is "an unknown category" "$(says "$(tag category Racing)")" "|"
+is "the first of two counts" "$(says "$(tag category racing)"$'\n'"$(tag category puzzle)")" "Racing|"
+is "a tag over two lines doesn't count" "$(says $'<meta name="game-category"\ncontent="racing">')" "|"
+pad=$(head -c 16384 /dev/zero | tr '\0' x)
+is "nor one beyond 16 KB" "$(says "$pad$(tag category racing)")" "|"
+for a in "" " " no FALSE 0; do is "not for adults: '$a'" "$(says "$(tag adult "$a")")" "|"; done
+is "a long reason is cut" "$(says "$(tag adult "${pad:0:500}")")" "|${pad:0:120}"
+is "a hostile reason is only text" "$(says "$(tag adult '$(touch $T/owned) `touch $T/owned`; &lt;img src=x&gt;')")" '|$(touch $T/owned) `touch $T/owned`; <img src=x>'
+[[ ! -e $T/owned ]] && ok "and nothing of it runs" || bad "and nothing of it runs"
+is "control and format characters go" "$(says "$(tag adult $'a\tb\e[31m\xe2\x80\xaec')")" "|a b [31mc"
+fresh $R; says "$(tag adult Blood)" >/dev/null; json check $R
+is "a reason is no warning" "$(jq -c '[.adult, .ok, .warnings]' <<<"$OUT")" '["Blood",true,[]]'
+json update foo; is "and holds no update" "$(jq -r '.[0].status' <<<"$OUT")" updated
+
+listed() { jq -n --arg r $R --arg u "$1" '[{repo: $r, category: "Puzzle", updated: $u}]' >"$cache/results.json"; }
+status() { json status; jq -r '.games[0] | "\(.category)|\(.adult)"' <<<"$OUT"; }
+lists() { json previews; status; }
+listed 2026-01-01T00:00:00Z
+is "before a page is read, the guess is shown" "$(status)" "Puzzle|"
+is "then what the page says; the guess stays without a category" "$(lists)" "Puzzle|Blood"
+has "only the top of the page is asked for" "$(<"$LOG")" "-r 0-16383"
+publish $R index.html "$(tag category racing)"
+is "a game that didn't change isn't read again" "$(lists)" "Puzzle|Blood"
+listed 2099-01-01T00:00:00Z
+export OFFLINE=1; is "being offline leaves the old answer" "$(lists)" "Puzzle|Blood"; unset OFFLINE
+export RAW_CODE=503; is "and so does a server error" "$(lists)" "Puzzle|Blood"; unset RAW_CODE
+is "a changed game is read again" "$(lists)" "Racing|"
+publish $R index.html "$(tag category shooter)"
+listed "$(date -u -d '1 minute ago' +%FT%TZ)"
+is "a page read within 5 minutes of a change is read again" "$(lists)" "Shooter|"
+is "no unfinished files are left" "$(find "$cache/previews" -name '.part.*')" ""
+for a in '[1]' '"x"' '{"category' ''; do printf '%s' "$a" >"$file"; is "a broken answer is skipped: '$a'" "$(status)" "Puzzle|"; done
+echo '{"category":"Racing"}' >"$file"; echo '{"category":"Arcade"}' >"$cache/previews/a__a.tags"
+chmod 000 "$file"; is "an unreadable answer isn't taken from another game" "$(status)" "Puzzle|"; chmod 600 "$file"
+chmod 000 "$cache/previews/a__a.tags"; is "nor does it hide the next one" "$(status)" "Racing|"
+rm "$T/src/$R/index.html"; publish $R; is "a page that is gone says nothing" "$(lists) $(jq -c .category "$file")" 'Puzzle| ""'
 }
 
 test_search() {
